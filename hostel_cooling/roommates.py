@@ -78,8 +78,7 @@ def shared_plan(
     fairness 0 minimises the roommates' average discomfort. fairness 1 minimises
     the discomfort of whoever is worst off. Energy and switching costs are shared.
     Forecast activity is ignored in favour of each roommate's own activities.
-    With one person this has the same objective as planner.plan, except that
-    discomfort keeps rising beyond 4 °C from the target.
+    With one person this has the same objective as planner.plan.
     """
     if not 1 <= len(forecast) <= 24:
         raise ValueError("forecast must cover 1 to 24 hours")

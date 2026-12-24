@@ -50,13 +50,13 @@ python tools/bench_planner.py --rooms 10000
 
 Measured on an AMD Ryzen 7 7435HS laptop (8 cores, 16 threads). Timings vary between runs; the one-thread speedup was 345 and 363 times in two runs. The rooms are synthetic and share the planner's own model and a perfect forecast, so this measures speed, not savings or comfort.
 
-- **Same answers:** 7,200 random cases were compared with the Python planner. All 6,960 solved cases gave the same schedule and cost to the last bit, and both rejected the other 240.
+- **Same answers:** 4,800 random rooms and 2,400 random shared rooms were compared with the Python planners. All 6,994 solved cases gave the same schedule and cost to the last bit, and both rejected the other 206.
 - **Why it is faster:** besides being compiled, it computes everything that does not depend on indoor temperature once per hour and action, then reuses it for every beam entry.
 - **Bad data:** each room is checked separately. NaN or out-of-range readings give that room an error status and leave the others unchanged.
 
 ### Roommates who want different temperatures
 
-`hostel_cooling/roommates.py` plans one fan, window and curtain for up to four people. Each person has their own target, tolerance and hours for studying, sleeping and being away. The strictest sleeper caps the fan. `fairness` runs from 0 (lowest average discomfort) to 1 (best for whoever is worst off), with 0.5 as the default. The C++ engine includes the same planner. The web app does not use it yet.
+`hostel_cooling/roommates.py` plans one fan, window and curtain for up to four people. Each person has their own target, tolerance and hours for studying, sleeping and being away. The strictest sleeper caps the fan. `fairness` runs from 0 (lowest average discomfort) to 1 (best for whoever is worst off), with 0.5 as the default. The C++ engine includes the same planner. In the web app, open **Use a city forecast** and tick **Plan for roommates**.
 
 ```powershell
 python tools/study_roommates.py --output build/roommates.json
@@ -75,7 +75,19 @@ This runs two simulated roommates through 20 weeks of real Pilani weather ([Open
 
 Planning for one person hurts the other. Averaging preferences works about as well as the fair planner at 3 °C apart, and worse at 5 °C. Pilani heat leaves someone uncomfortable most of the time under every plan.
 
-**Known issue in the one-person planners.** The fuzzy comfort vote stops at 3, reached 4 °C from the target. In hotter rooms the one-person planners see no benefit from the fan and can turn it off. The roommate planner scores discomfort without that limit.
+### Corrected: the fan switched off in extreme heat
+
+Until December 2026 the optimizer and planners scored the fuzzy comfort vote, which stops at 3 once a room feels 4 °C from the target. Hotter than that, every setting looked equally bad, so they switched the fan off to save electricity. They now score discomfort that keeps rising. The displayed vote still runs from -3 to 3.
+
+The submitted study in `outputs/study/` used the old score and is kept as submitted. Rerunning it with the corrected score changes its main finding:
+
+| Three simulated weeks | Fan Wh/day | Discomfort | Acceptance |
+|---|---:|---:|---:|
+| Fixed schedule | 448.0 | 52.3% | 54.5% |
+| Preference memory + physics + GA, as submitted | 290.7 | 54.7% | 44.6% |
+| Preference memory + physics + GA, corrected | 528.1 | 52.5% | 46.5% |
+
+The submitted 35.1% fan saving came from that fault. With the default weights the corrected controller uses 17.9% more fan electricity than the fixed schedule. Raising `energy_weight` trades some comfort for energy.
 
 ### Full local-model mode
 
@@ -138,9 +150,10 @@ python tools/verify_submission.py
 
 The pipeline trains/saves models, generates a separate 14-day noisy pilot, calibrates the controller on chronological training data, compares nine methods over seven days and three weather seeds at a common hourly control cadence, evaluates 24 held-out language phrases, runs six predeclared energy weights, and produces the report.
 
-To reproduce the frozen submitted results quickly without downloading the large transformer, use its recorded actual responses:
+To reproduce the frozen submitted results quickly without downloading the large transformer, use its recorded actual responses. Check out the submitted revision first, because later versions correct the comfort score:
 
 ```powershell
+git checkout 85a8657
 python -m hostel_cooling study --backend replay --output build/replay-study
 python tools/verify_replay.py
 ```
@@ -219,4 +232,4 @@ Run the browser check against a running dashboard. It creates and erases unique 
 
 ## Optional city forecast
 
-Open **Use a city forecast**, search for a city, choose a location and click **Plan 12 hours**. Search sends the query to Open-Meteo and planning sends coordinates. The first forecast hour fills outdoor inputs and local time. Forecast wind is for open ground at 10 m, so the room model uses half of it, capped at 15 m/s. The half is an assumed shelter factor, not a measured one. Each row shows suggested settings and simulated end-of-hour readings for the selected activity. Indoor readings stay local. Run the plan again after edits.
+Open **Use a city forecast**, search for a city, choose a location and click **Plan 12 hours**. Search sends the query to Open-Meteo and planning sends coordinates. The first forecast hour fills outdoor inputs and local time. Forecast wind is for open ground at 10 m, so the room model uses half of it, capped at 15 m/s. The half is an assumed shelter factor, not a measured one. Each row shows suggested settings and simulated end-of-hour readings for the selected activity. **Plan for roommates** takes two to four people's preferred temperatures and hours instead, and shows how the room should feel to each of them. Indoor readings stay local. Run the plan again after edits.

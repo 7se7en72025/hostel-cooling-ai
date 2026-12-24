@@ -118,11 +118,22 @@
                   <p class="small muted">Search sends your city to Open-Meteo. Planning sends the selected coordinates and fills outdoor readings and local time. Room simulation runs locally.</p>
                   <form id="city-search">
                     <label>City<input id="city-query" required minlength="2" maxlength="100" /></label>
-                    <button>Search</button>
+                    <button class="secondary">Search</button>
                   </form>
                   <div id="city-choice" hidden>
                     <label>Location<select id="city-list"></select></label>
-                    <button type="button" id="city-plan">Plan 12 hours</button>
+                    <button type="button" id="city-plan" class="primary">Plan 12 hours</button>
+                  </div>
+                  <label class="share-toggle"><input type="checkbox" id="share-room" /> Plan for roommates</label>
+                  <div id="roommates" hidden>
+                    <p class="small muted">Give each person's preferred temperature and usual hours. They count as studying at other times. The plan uses these instead of your saved preferences.</p>
+                    <div id="people"></div>
+                    <button type="button" id="add-person" class="secondary">Add a person</button>
+                    <label>When you disagree<select id="fairness">
+                      <option value="0.5">Balance everyone</option>
+                      <option value="0">Lowest average discomfort</option>
+                      <option value="1">Protect whoever is worst off</option>
+                    </select></label>
                   </div>
                   <p role="status" class="small" id="city-status"></p>
                   <div id="city-results"></div>

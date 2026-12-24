@@ -6,6 +6,7 @@ import secrets
 from dataclasses import asdict, replace
 from .planner import plan
 from .optimizer import rollout
+from .roommates import Roommate, shared_plan, shared_rollout
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import urlsplit
@@ -57,23 +58,58 @@ FINAL_RUN_FILES = (
 )
 
 
+def roommate(data, hours):
+    """A roommate from {"target_c": 27, "sleep": [23, 7], "away": [9, 17]}."""
+    if not isinstance(data, dict) or set(data) != {"target_c", "sleep", "away"}:
+        raise ValueError("each person needs target_c, sleep and away")
+    spans = {}
+    for name in ("away", "sleep"):
+        span = data[name]
+        if (
+            not isinstance(span, list)
+            or len(span) != 2
+            or any(type(h) is not int or not 0 <= h <= 23 for h in span)
+        ):
+            raise ValueError(f"{name} must be a start and end hour from 0 to 23")
+        spans[name] = span
+
+    def activity(hour):
+        for name, (start, end) in spans.items():
+            # An end before the start runs past midnight. Equal hours mean never.
+            if (hour - start) % 24 < (end - start) % 24:
+                return name
+        return "study"
+
+    preference = Preference().patched({"target_c": data["target_c"]})
+    return Roommate(preference, tuple(activity(int(h)) for h in hours))
+
+
 def weather_plan(data, defaults, preference, routine):
     from .weather import fetch_forecast
 
     hours = data.get("hours", 12)
     if type(hours) is not int or not 1 <= hours <= 24:
         raise ValueError("hours must be an integer from 1 to 24")
+    shared = data.get("people")
+    if shared is not None and (
+        not isinstance(shared, list) or not 2 <= len(shared) <= 4
+    ):
+        raise ValueError("a shared room needs 2 to 4 people")
     raw = dict(data.get("conditions", {}))
     auto = raw.get("activity") == "auto"
-    if auto:
-        raw.pop("activity")
+    if auto or shared:
+        raw.pop("activity", None)
+    # Check people before asking the weather service for anything.
+    for person in shared or ():
+        roommate(person, ())
     room = Room(**{**defaults, **data.get("room", {})})
     current = Action(**data.get("current", {}))
     preference = preference.patched(data.get("preference", {}))
     conditions, times, timezone = fetch_forecast(
         data["latitude"], data["longitude"], Conditions(**raw), hours
     )
-    if auto:
+    people = [roommate(p, (c.hour for c in conditions)) for p in shared or ()]
+    if auto and not people:
         conditions = [
             replace(
                 c,
@@ -83,16 +119,42 @@ def weather_plan(data, defaults, preference, routine):
             )
             for c, time in zip(conditions, times, strict=True)
         ]
-    result = plan(room, conditions, preference, current)
+    if people:
+        result = shared_plan(
+            room, conditions, people, current, data.get("fairness", 0.5)
+        )
+    else:
+        result = plan(room, conditions, preference, current)
     state = conditions[0]
     rows = []
-    for c, time, action in zip(conditions, times, result.actions, strict=True):
+    for i, (c, time, action) in enumerate(
+        zip(conditions, times, result.actions, strict=True)
+    ):
         start = replace(c, indoor_c=state.indoor_c, rh=state.rh)
-        _, state = rollout(room, start, preference, action, current)
+        if people:
+            activities = [p.activities[i] for p in people]
+            *_, state = shared_rollout(room, start, people, activities, action, current)
+            person_rows = [
+                {
+                    "activity": a,
+                    # How much warmer than they want it feels to them, in °C.
+                    "too_warm_c": None
+                    if a == "away"
+                    else fuzzy_vote(
+                        replace(state, activity=a), room, action, p.preference
+                    )["effective_c"]
+                    - p.preference.target(a),
+                }
+                for p, a in zip(people, activities, strict=True)
+            ]
+        else:
+            _, state = rollout(room, start, preference, action, current)
+            person_rows = []
         rows.append(
             {
                 "time": time,
-                "activity": c.activity,
+                "activity": None if people else c.activity,
+                "people": person_rows,
                 "outdoor_c": c.outdoor_c,
                 "outdoor_rh": c.outdoor_rh,
                 "solar_w_m2": c.solar_w_m2,
