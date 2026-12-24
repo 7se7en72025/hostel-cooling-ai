@@ -17,6 +17,7 @@
 |---|---|
 | Server crashes or is killed | It rebuilds its state from the snapshot and log. Acknowledged readings are there. Rooms resend the rest. |
 | Crash halfway through a write | Each batch is one line with a checksum, so it is kept in full or dropped in full. A dropped batch was never acknowledged. |
+| Two crashes in a row | Recovery syncs the log before confirming anything it read, so a second power cut cannot undo it. |
 | Log damaged in any other way | The server refuses to start instead of guessing. |
 | Disk full or write error | The server stops without acknowledging. After a failed write it cannot know what was saved, but a restart reads it from the log. |
 | Room loses its connection | It follows its last plan, then a fixed schedule. It keeps the newest 120 readings and sends them in order later. |

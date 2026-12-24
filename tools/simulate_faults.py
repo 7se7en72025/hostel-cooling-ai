@@ -82,7 +82,8 @@ class SimLoop(asyncio.SelectorEventLoop):
                 future.set_result(result)
 
         rng = self.world.rng
-        self.call_later(rng.expovariate(200) + (rng.random() < 0.02) * 5, work)
+        slow = (rng.random() < 0.02) * 5 * self.world.faults
+        self.call_later(rng.expovariate(200) + slow, work)
         return future
 
 
@@ -120,7 +121,7 @@ class SimWriter:
 
     def _later(self, action):
         loop, rng = asyncio.get_running_loop(), self.connection.world.rng
-        slow = (rng.random() < 0.01) * rng.uniform(0, 15)
+        slow = (rng.random() < 0.01) * rng.uniform(0, 15) * self.connection.world.faults
         # Later data must arrive later: timers set for the same moment run in any order.
         self.last = max(self.last + 1e-6, loop.time() + rng.expovariate(50) + slow)
         loop.call_at(self.last, action)
@@ -205,12 +206,20 @@ class World:
             raise PowerCut
         return result
 
+    def forget(self, path):
+        """The system may give a deleted file's number to a new one."""
+        if path.exists():
+            self.synced.pop(path.stat().st_ino, None)
+
     def fsync(self, handle):
         def sync():
             info = os.fstat(handle)
             self.synced[info.st_ino] = info.st_size
 
         self.disk_step(sync)
+
+    def sync_folder(self, folder):
+        self.disk_step(lambda: None)
 
     def lose_unsynced(self):
         for path in sorted(self.folder.iterdir()):
@@ -372,6 +381,8 @@ class World:
         rng = self.rng
         while self.faults:
             await asyncio.sleep(rng.expovariate(1 / 10))
+            if not self.faults:
+                return
             if self.connections and rng.random() < self.drop_rate:
                 connection = rng.choice(list(self.connections))
                 if rng.random() < 0.5:
@@ -457,17 +468,32 @@ def simulate(seed, minutes=20, trace=False):
         unlink = Path.unlink
 
         def watched_unlink(path, *args, **kwargs):
-            if path.parent == world.folder:
-                return world.disk_step(unlink, path, *args, **kwargs)
-            return unlink(path, *args, **kwargs)
+            if path.parent != world.folder:
+                return unlink(path, *args, **kwargs)
+
+            def step():
+                world.forget(path)
+                unlink(path, *args, **kwargs)
+
+            return world.disk_step(step)
 
         replace = os.replace
+
+        def watched_replace(source, target):
+            def step():
+                world.forget(target)
+                replace(source, target)
+
+            world.disk_step(step)
+
         try:
             with (
                 patch("asyncio.open_connection", world.open_connection),
                 patch("asyncio.start_server", world.start_server),
                 patch("os.fsync", world.fsync),
-                patch("os.replace", lambda *a: world.disk_step(replace, *a)),
+                patch("os.replace", watched_replace),
+                # The same steps on every system, so that seeds mean the same thing.
+                patch("hostel_cooling.journal._sync_folder", world.sync_folder),
                 patch.object(Path, "unlink", watched_unlink),
             ):
                 loop.run_until_complete(world.run(minutes))
@@ -501,7 +527,9 @@ def main():
             total.update(count)
             if failures:
                 bad += 1
-                print(f"seed {seed} failed: {failures[0]}")
+                # GitHub shows lines that start with ::error:: next to the results.
+                mark = "::error::" if os.environ.get("GITHUB_ACTIONS") else ""
+                print(f"{mark}seed {seed} failed: {failures[0]}")
     hours = args.seeds * 25 / 60
     print(
         f"{args.seeds} seeds, {bad} failed, {hours:.0f} simulated hours "

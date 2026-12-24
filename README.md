@@ -95,7 +95,9 @@ The load test runs the server and 10,000 simulated rooms on one laptop, each wit
 
 - **Nothing acknowledged was lost:** all 256,762 readings acknowledged in that run were still there after the kill. The restarted server took 1.6 s to start and reload its log.
 - **Limit:** with 2,000 rooms sending faster, one server handled about 8,000 readings a second. Half the answers then took up to 0.2 s.
-- **Faults:** the simulator runs the real server and rooms through power cuts, half-written files, broken connections, restarts and bad sensors, with simulated time, disk and network. A seed always replays the same way. It found a real bug: a reading could be lost when a room restarted while its last message was still queued. That is fixed and has its own test.
+- **Faults:** the simulator runs the real server and rooms through power cuts, half-written files, broken connections, restarts and bad sensors, with simulated time, disk and network. A seed always replays the same way. It found two real bugs, both fixed and tested:
+  - A reading could be lost when a room restarted while its last message was still queued.
+  - A reading could be lost if power failed twice in a row. The restarted server confirmed what it had read back from memory before making sure it was on disk.
 
 The rooms are simulated and share the laptop with the server, so there is no real network. Timings vary between runs; another run had 99% of answers within 30 ms in normal running. Windows accepted only about 400 to 600 new connections a second here, which sets the reconnect time. Rooms are not authenticated, so use it only on a private network. [Design and failure handling](docs/ROOM_SERVICE.md)
 

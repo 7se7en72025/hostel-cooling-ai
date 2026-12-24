@@ -65,6 +65,8 @@ class Journal:
             snapshot, first = saved["state"], saved["segment"]
         yield snapshot
         # A crash between writing a snapshot and tidying up leaves older logs behind.
+        # Make sure the snapshot's new name is on disk before deleting them.
+        _sync_folder(self.folder)
         for number in self._segments():
             if number < first:
                 self._segment(number).unlink()
@@ -89,7 +91,7 @@ class Journal:
             self.recovered["records"] += len(batch)
             offset += len(line)
         rest = data[offset:]
-        if not rest:
+        if not rest and not last:
             return
         # A batch is written only after the one before it is safely on disk, so a crash
         # can damage just the last. Anything else means the file was changed later.
@@ -98,6 +100,8 @@ class Journal:
         ):
             raise JournalError(f"{path} is damaged at byte {offset}")
         self.recovered["torn_bytes"] += len(rest)
+        # What was just read may be in memory only, if the last server died before its
+        # sync. Rooms are about to be told it is stored, so sync even an intact file.
         with path.open("r+b") as file:
             file.truncate(offset)
             os.fsync(file.fileno())

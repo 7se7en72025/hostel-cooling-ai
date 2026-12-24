@@ -65,6 +65,16 @@ class JournalTests(unittest.TestCase):
             self.assertEqual(path.stat().st_size, ([0] + ends)[whole])
             self.assertEqual(info["torn_bytes"], cut - ([0] + ends)[whole])
 
+    def test_recovery_syncs_what_it_read(self):
+        """Found by tools/simulate_faults.py: a second power cut lost a reading that
+        had been read back from memory and confirmed, but never reached the disk."""
+        self.write([["a", 1]])
+        with patch("hostel_cooling.journal.os.fsync") as fsync:
+            journal = Journal(self.folder)
+            self.assertEqual(list(journal.recover()), [None, ["a", 1]])
+            journal.close()
+        self.assertTrue(fsync.called)
+
     def test_damage_that_a_crash_cannot_cause_is_refused(self):
         path = self.write([["a", 1]], [["a", 2]], [["a", 3]])
         data = bytearray(path.read_bytes())
