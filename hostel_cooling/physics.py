@@ -13,7 +13,8 @@ def humidity_ratio(temp, rh):
     return 0.62198 * vapour / (101325 - vapour)
 
 
-def step(room, c, action, minutes=15):
+def step(room, c, action, minutes=15, people=None):
+    """Advance the room. people lists each occupant's activity when several share it."""
     if not 0 < minutes <= 1440:
         raise ValueError("minutes must be in (0, 1440]")
     seconds = minutes * 60
@@ -34,7 +35,8 @@ def step(room, c, action, minutes=15):
         * orientation
         * (0.25 if action.curtain else 1)
     )
-    internal = 8 if c.activity == "away" else (75 if c.activity == "sleep" else 120)
+    present = [a for a in (people or (c.activity,)) if a != "away"]
+    internal = sum(75 if a == "sleep" else 120 for a in present) or 8
     fan_w = room.fan_w[action.fan]
     gains = solar + internal + fan_w
     equilibrium = c.outdoor_c + gains / conductance
@@ -44,7 +46,7 @@ def step(room, c, action, minutes=15):
     # Moisture balance on air mass; constant outdoor forcing over the timestep.
     outdoor_w = humidity_ratio(c.outdoor_c, c.outdoor_rh)
     initial_w = humidity_ratio(c.indoor_c, c.rh)
-    moisture_kg_s = 0 if c.activity == "away" else 0.04 / 3600
+    moisture_kg_s = 0.04 / 3600 * len(present)
     moisture_eq = outdoor_w + moisture_kg_s / (1.2 * flow)
     w = moisture_eq + (initial_w - moisture_eq) * math.exp(-flow * seconds / volume)
     vapour = 101325 * w / (0.62198 + w)

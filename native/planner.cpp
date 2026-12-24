@@ -1,4 +1,5 @@
-// Beam-search cooling planner. planner.py is the reference implementation.
+// Beam-search cooling planners. planner.py (one person) and roommates.py (shared
+// rooms) are the reference implementations.
 //
 // Arithmetic keeps the reference's order of operations so that both give the
 // same schedule and cost. The speed comes from work that does not depend on
@@ -56,6 +57,7 @@ enum Status : int64_t { OK = 0, BAD_INPUT = 1, STATE_OUT_OF_RANGE = 2, NO_MEMORY
 namespace {
 
 constexpr int STEPS = 4, MAX_HOURS = 24, MAX_BEAM = 256, MAX_ACTIONS = 24;
+constexpr int MAX_PEOPLE = 4;
 constexpr double SECONDS = 15 * 60;
 
 // False for NaN, so corrupt telemetry is rejected before any planning.
@@ -97,8 +99,17 @@ bool valid(const Start& s) {
 struct Prepared {
     Action action;
     double equilibrium_c[STEPS], heat_decay, moisture_eq, moisture_decay;
-    double relief, noise, stuffy, energy;
+    double relief, fan_wh;
+    double noise, stuffy, energy;  // for the one-person planner
 };
+
+double noise_cost(const Preference& p, int fan, bool sleep) {
+    const double level = fan / 3.0;
+    return p.noise_weight * (level * level) * (sleep ? 1 : 0.15);
+}
+double stuffy_cost(const Preference& p, int fan, bool study) {
+    return 0.25 * (p.study_airflow && study && fan == 0 ? 1 : 0);
+}
 
 struct Node {
     double cost, indoor_c, rh, saturation;
@@ -112,14 +123,13 @@ struct Link {
     Action action;
 };
 
-int prepare(const Room& room, const Hour& h, const Preference& p, Prepared* out) {
-    const bool away = h.activity == 2, sleep = h.activity == 1, study = h.activity == 0;
-    const int fans = away ? 1 : 1 + (sleep ? static_cast<int>(p.sleep_max_fan) : 3);
+// Fills the allowed actions for one hour in the reference's order. max_fan is
+// already capped for sleepers, or 0 when nobody is in the room.
+int prepare(const Room& room, const Hour& h, int max_fan, double internal, double moisture_kg_s,
+            Prepared* out) {
     const int windows = h.window_blocked ? 1 : 3;
     const double volume = room.area_m2 * room.height_m;
     const double outdoor_w = humidity_ratio(h.outdoor_rh, saturation_pa(h.outdoor_c));
-    const double internal = away ? 8 : sleep ? 75 : 120;
-    const double moisture_kg_s = away ? 0 : 0.04 / 3600;
 
     double orientation[STEPS];
     double clock = h.hour;
@@ -133,7 +143,7 @@ int prepare(const Room& room, const Hour& h, const Preference& p, Prepared* out)
     }
 
     int n = 0;
-    for (int fan = 0; fan < fans; ++fan)
+    for (int fan = 0; fan <= max_fan; ++fan)
         for (int half = 0; half < windows; ++half)
             for (int curtain = 0; curtain < 2; ++curtain) {
                 Prepared& a = out[n++];
@@ -153,10 +163,7 @@ int prepare(const Room& room, const Hour& h, const Preference& p, Prepared* out)
                 const double speed =
                     std::min(1.8, room.fan_speed_ms[fan] + 0.12 * window * h.wind_ms);
                 a.relief = 1.6 * std::pow(std::max(0.0, speed - 0.1), 0.6);
-                const double level = fan / 3.0;
-                a.noise = p.noise_weight * (level * level) * (sleep ? 1 : 0.15);
-                a.stuffy = 0.25 * (p.study_airflow && study && fan == 0 ? 1 : 0);
-                a.energy = p.energy_weight * (fan_w * 15 / 60) / 16.25;
+                a.fan_wh = fan_w * 15 / 60;
             }
     return n;
 }
@@ -172,12 +179,91 @@ double thermal_vote(double error) {
     return weighted / total;
 }
 
+// Moves indoor air 15 minutes ahead. False if it leaves the model's valid range.
+bool advance(const Prepared& a, int step, double& t, double& rh, double& saturation) {
+    const double w0 = humidity_ratio(rh, saturation);
+    t = a.equilibrium_c[step] + (t - a.equilibrium_c[step]) * a.heat_decay;
+    if (!within(t, 5, 50)) return false;
+    const double w = a.moisture_eq + (w0 - a.moisture_eq) * a.moisture_decay;
+    const double vapour = 101325 * w / (0.62198 + w);
+    saturation = saturation_pa(t);
+    rh = std::max(1.0, std::min(100.0, 100 * vapour / saturation));
+    return true;
+}
+
+// Felt temperature minus the target.
+double thermal_error(const Prepared& a, double t, double rh, double target) {
+    return t - (t > 25 ? a.relief : 0) + std::max(0.0, rh - 60) * 0.018 - target;
+}
+double violation_cost(double error, double tolerance) {
+    return 0.5 * (std::fabs(error) > tolerance ? 1 : 0);
+}
+
+double switching_cost(const Action& to, double fan, double window, double curtain) {
+    return 0.035 * (std::fabs(to.fan - fan) + std::fabs(to.half_windows * 0.5 - window) +
+                    std::fabs(to.curtain - curtain));
+}
+
+// Keeps the cheapest `width` candidates in order, and the best cut one in `bound`.
+// Ties keep generation order, as Python's stable sort does.
+template <class C>
+int prune(std::vector<C>& candidates, int width, double& bound) {
+    const auto cheaper = [](const C& x, const C& y) {
+        if (x.cost != y.cost) return x.cost < y.cost;
+        return x.parent != y.parent ? x.parent < y.parent : x.action < y.action;
+    };
+    const int found = static_cast<int>(candidates.size());
+    std::partial_sort(candidates.begin(), candidates.begin() + std::min(found, width + 1),
+                      candidates.end(), cheaper);
+    if (found > width) bound = std::min(bound, candidates[width].cost);
+    return std::min(found, width);
+}
+
+// Shared-room search. Each entry carries every person's running discomfort,
+// because the worst-off person is only known once hours are added up.
+struct Person {
+    double target_c, tolerance_c, noise[4], stuffy[4];
+    int index;
+};
+struct SharedNode {
+    double shared, discomfort[MAX_PEOPLE], indoor_c, rh, saturation;
+};
+struct SharedCandidate {
+    double cost;
+    int32_t parent, action;
+    SharedNode node;
+};
+
 struct Workspace {
-    std::vector<Node> beam;
+    std::vector<Node> beam, first;
     std::vector<Candidate> candidates;
+    std::vector<SharedNode> shared_beam, shared_first;
+    std::vector<SharedCandidate> shared_candidates;
     std::vector<Link> links;
     Prepared prepared[MAX_ACTIONS];
 };
+
+struct Previous {
+    double fan, window, curtain;
+};
+Previous previous(const Workspace& ws, const Start& start, int hour, int width, int entry) {
+    if (!hour)
+        return {static_cast<double>(start.fan), start.window, static_cast<double>(start.curtain)};
+    const Action& a = ws.links[static_cast<size_t>(hour - 1) * width + entry].action;
+    return {static_cast<double>(a.fan), a.half_windows * 0.5, static_cast<double>(a.curtain)};
+}
+
+// Follows the best entry back to its first hour. Returns its index in that hour.
+int trace(const Workspace& ws, int horizon, int width, Action* schedule) {
+    int entry = 0, k = 0;
+    for (int h = horizon - 1; h >= 0; --h) {
+        const Link& link = ws.links[static_cast<size_t>(h) * width + k];
+        schedule[h] = link.action;
+        entry = k;
+        k = link.parent;
+    }
+    return entry;
+}
 
 Status search(const Room& room, const Hour* hours, int horizon, const Preference& p,
               const Start& start, int width, Workspace& ws, Action* schedule, Result& out) {
@@ -188,131 +274,185 @@ Status search(const Room& room, const Hour* hours, int horizon, const Preference
     ws.links.resize(static_cast<size_t>(horizon) * width);
     ws.beam.assign(1, {0, start.indoor_c, start.rh, saturation_pa(start.indoor_c)});
     double bound = std::numeric_limits<double>::infinity();
-    out.evaluations = 0;
 
     for (int h = 0; h < horizon; ++h) {
         const Hour& row = hours[h];
-        const bool occupied = row.activity != 2;
+        const bool study = row.activity == 0, sleep = row.activity == 1, away = row.activity == 2;
         const double target = p.target_c[row.activity];
-        const int actions = prepare(room, row, p, ws.prepared);
-        ws.candidates.clear();
+        const int max_fan = away ? 0 : sleep ? static_cast<int>(p.sleep_max_fan) : 3;
+        const int actions = prepare(room, row, max_fan, away ? 8 : sleep ? 75 : 120,
+                                    away ? 0 : 0.04 / 3600, ws.prepared);
+        for (int i = 0; i < actions; ++i) {
+            Prepared& a = ws.prepared[i];
+            a.noise = noise_cost(p, a.action.fan, sleep);
+            a.stuffy = stuffy_cost(p, a.action.fan, study);
+            a.energy = p.energy_weight * a.fan_wh / 16.25;
+        }
 
+        ws.candidates.clear();
         for (int b = 0; b < static_cast<int>(ws.beam.size()); ++b) {
             const Node& node = ws.beam[b];
-            double fan = static_cast<double>(start.fan), window = start.window;
-            double curtain = static_cast<double>(start.curtain);
-            if (h) {
-                const Action& last = ws.links[static_cast<size_t>(h - 1) * width + b].action;
-                fan = last.fan, window = last.half_windows * 0.5, curtain = last.curtain;
-            }
+            const Previous last = previous(ws, start, h, width, b);
             for (int i = 0; i < actions; ++i) {
                 const Prepared& a = ws.prepared[i];
                 double t = node.indoor_c, rh = node.rh, saturation = node.saturation, cost = 0;
                 for (int s = 0; s < STEPS; ++s) {
-                    const double w0 = humidity_ratio(rh, saturation);
-                    t = a.equilibrium_c[s] + (t - a.equilibrium_c[s]) * a.heat_decay;
-                    if (!within(t, 5, 50)) return STATE_OUT_OF_RANGE;
-                    const double w = a.moisture_eq + (w0 - a.moisture_eq) * a.moisture_decay;
-                    const double vapour = 101325 * w / (0.62198 + w);
-                    saturation = saturation_pa(t);
-                    rh = std::max(1.0, std::min(100.0, 100 * vapour / saturation));
-                    if (occupied) {
-                        const double error = t - (t > 25 ? a.relief : 0) +
-                                             std::max(0.0, rh - 60) * 0.018 - target;
+                    if (!advance(a, s, t, rh, saturation)) return STATE_OUT_OF_RANGE;
+                    if (!away) {
+                        const double error = thermal_error(a, t, rh, target);
                         cost += std::fabs(thermal_vote(error)) +
-                                0.5 * (std::fabs(error) > p.tolerance_c ? 1 : 0);
+                                violation_cost(error, p.tolerance_c);
                         cost += a.noise;
                         cost += a.stuffy;
                     }
                     cost += a.energy;
                 }
                 cost /= STEPS;
-                cost += 0.035 * (std::fabs(a.action.fan - fan) +
-                                 std::fabs(a.action.half_windows * 0.5 - window) +
-                                 std::fabs(a.action.curtain - curtain));
+                cost += switching_cost(a.action, last.fan, last.window, last.curtain);
                 ws.candidates.push_back({node.cost + cost, t, rh, saturation, b, i});
             }
         }
 
         out.evaluations += static_cast<int64_t>(ws.candidates.size());
-        // Ties keep generation order, as Python's stable sort does.
-        const auto cheaper = [](const Candidate& x, const Candidate& y) {
-            if (x.cost != y.cost) return x.cost < y.cost;
-            return x.parent != y.parent ? x.parent < y.parent : x.action < y.action;
-        };
-        const int found = static_cast<int>(ws.candidates.size()), keep = std::min(found, width);
-        std::partial_sort(ws.candidates.begin(),
-                          ws.candidates.begin() + std::min(found, width + 1),
-                          ws.candidates.end(), cheaper);
-        if (found > width) bound = std::min(bound, ws.candidates[width].cost);
+        const int keep = prune(ws.candidates, width, bound);
         ws.beam.clear();
         for (int k = 0; k < keep; ++k) {
             const Candidate& c = ws.candidates[k];
             ws.beam.push_back({c.cost, c.indoor_c, c.rh, c.saturation});
             ws.links[static_cast<size_t>(h) * width + k] = {c.parent, ws.prepared[c.action].action};
         }
+        if (!h) ws.first = ws.beam;
     }
 
-    for (int h = horizon - 1, k = 0; h >= 0; --h) {
-        const Link& link = ws.links[static_cast<size_t>(h) * width + k];
-        schedule[h] = link.action;
-        k = link.parent;
-    }
+    const Node& first = ws.first[trace(ws, horizon, width, schedule)];
+    out.first_hour_c = first.indoor_c;
+    out.first_hour_rh = first.rh;
     out.cost = ws.beam[0].cost;
     out.lower_bound = std::min(out.cost, bound);
-
-    // State after the first hour, for closed-loop simulation. Recomputed because
-    // the search keeps only the states of the current layer.
-    prepare(room, hours[0], p, ws.prepared);
-    const Prepared* first = ws.prepared;
-    while (first->action.fan != schedule[0].fan ||
-           first->action.half_windows != schedule[0].half_windows ||
-           first->action.curtain != schedule[0].curtain)
-        ++first;
-    double t = start.indoor_c, rh = start.rh;
-    for (double equilibrium : first->equilibrium_c) {
-        const double w0 = humidity_ratio(rh, saturation_pa(t));
-        t = equilibrium + (t - equilibrium) * first->heat_decay;
-        const double w = first->moisture_eq + (w0 - first->moisture_eq) * first->moisture_decay;
-        rh = std::max(1.0, std::min(100.0, 100 * (101325 * w / (0.62198 + w)) / saturation_pa(t)));
-    }
-    out.first_hour_c = t;
-    out.first_hour_rh = rh;
     return OK;
 }
 
-}  // namespace
+Status search_shared(const Room& room, const Hour* hours, int horizon, const Preference* p,
+                     const int64_t* activities, int people, const Start& start, double fairness,
+                     int width, Workspace& ws, Action* schedule, double* discomfort, Result& out) {
+    if (!valid(room) || !valid(start)) return BAD_INPUT;
+    double energy_weight = 0;
+    for (int i = 0; i < people; ++i) {
+        if (!valid(p[i])) return BAD_INPUT;
+        energy_weight += p[i].energy_weight;
+    }
+    energy_weight /= people;
+    for (int h = 0; h < horizon; ++h) {
+        if (!valid(hours[h])) return BAD_INPUT;
+        for (int i = 0; i < people; ++i)
+            if (activities[h * people + i] < 0 || activities[h * people + i] > 2) return BAD_INPUT;
+    }
 
-API int64_t hostel_planner_abi() { return 1; }
+    ws.links.resize(static_cast<size_t>(horizon) * width);
+    ws.shared_beam.assign(
+        1, {0, {0, 0, 0, 0}, start.indoor_c, start.rh, saturation_pa(start.indoor_c)});
+    double bound = std::numeric_limits<double>::infinity();
 
-// Plans `count` independent rooms. hours and schedules hold `horizon` entries
-// per room. One bad room gets its own status and does not affect the others.
-// Returns nonzero only when the call itself is malformed.
-API int64_t hostel_plan_batch(const Room* rooms, const Hour* hours, const Preference* preferences,
-                              const Start* starts, int64_t count, int64_t horizon, int64_t width,
-                              int64_t threads, Action* schedules, Result* results) {
-    if (!rooms || !hours || !preferences || !starts || !schedules || !results || count < 0 ||
-        horizon < 1 || horizon > MAX_HOURS || width < 1 || width > MAX_BEAM || threads < 1 ||
-        threads > 256)
-        return BAD_INPUT;
+    for (int h = 0; h < horizon; ++h) {
+        Person present[MAX_PEOPLE];
+        int count = 0, max_fan = 3;
+        double internal = 0;
+        for (int i = 0; i < people; ++i) {
+            const int64_t activity = activities[h * people + i];
+            if (activity == 2) continue;
+            const bool sleep = activity == 1;
+            Person& person = present[count++];
+            person.index = i;
+            person.target_c = p[i].target_c[activity];
+            person.tolerance_c = p[i].tolerance_c;
+            for (int fan = 0; fan < 4; ++fan) {
+                person.noise[fan] = noise_cost(p[i], fan, sleep);
+                person.stuffy[fan] = stuffy_cost(p[i], fan, !sleep);
+            }
+            if (sleep) max_fan = std::min(max_fan, static_cast<int>(p[i].sleep_max_fan));
+            internal += sleep ? 75 : 120;
+        }
+        const int actions = prepare(room, hours[h], count ? max_fan : 0, count ? internal : 8,
+                                    0.04 / 3600 * count, ws.prepared);
 
+        ws.shared_candidates.clear();
+        for (int b = 0; b < static_cast<int>(ws.shared_beam.size()); ++b) {
+            const SharedNode& node = ws.shared_beam[b];
+            const Previous last = previous(ws, start, h, width, b);
+            for (int i = 0; i < actions; ++i) {
+                const Prepared& a = ws.prepared[i];
+                const int fan = a.action.fan;
+                SharedNode end = node;
+                double felt[MAX_PEOPLE] = {0, 0, 0, 0}, shared = 0;
+                for (int s = 0; s < STEPS; ++s) {
+                    if (!advance(a, s, end.indoor_c, end.rh, end.saturation))
+                        return STATE_OUT_OF_RANGE;
+                    for (int k = 0; k < count; ++k) {
+                        const Person& person = present[k];
+                        const double error =
+                            thermal_error(a, end.indoor_c, end.rh, person.target_c);
+                        // Unlike the vote, this keeps rising in extreme heat. See roommates.py.
+                        felt[person.index] += 0.75 * std::fabs(error) +
+                                              violation_cost(error, person.tolerance_c) +
+                                              person.noise[fan] + person.stuffy[fan];
+                    }
+                    shared += energy_weight * a.fan_wh / 16.25;
+                }
+                end.shared += shared / STEPS +
+                              switching_cost(a.action, last.fan, last.window, last.curtain);
+                double sum = 0, worst = 0;
+                for (int k = 0; k < people; ++k) {
+                    end.discomfort[k] += felt[k] / STEPS;
+                    sum += end.discomfort[k];
+                    worst = std::max(worst, end.discomfort[k]);
+                }
+                const double cost =
+                    end.shared + (1 - fairness) * (sum / people) + fairness * worst;
+                ws.shared_candidates.push_back({cost, b, i, end});
+            }
+        }
+
+        out.evaluations += static_cast<int64_t>(ws.shared_candidates.size());
+        const int keep = prune(ws.shared_candidates, width, bound);
+        out.cost = ws.shared_candidates[0].cost;
+        ws.shared_beam.clear();
+        for (int k = 0; k < keep; ++k) {
+            const SharedCandidate& c = ws.shared_candidates[k];
+            ws.shared_beam.push_back(c.node);
+            ws.links[static_cast<size_t>(h) * width + k] = {c.parent, ws.prepared[c.action].action};
+        }
+        if (!h) ws.shared_first = ws.shared_beam;
+    }
+
+    const SharedNode& first = ws.shared_first[trace(ws, horizon, width, schedule)];
+    out.first_hour_c = first.indoor_c;
+    out.first_hour_rh = first.rh;
+    out.lower_bound = std::min(out.cost, bound);
+    std::copy_n(ws.shared_beam[0].discomfort, people, discomfort);
+    return OK;
+}
+
+// Runs plan(room index, workspace, result) for every room. A room that fails
+// keeps a status and blank output, and the others carry on.
+template <class Plan>
+void for_each_room(int64_t count, int64_t threads, Result* results, const Plan& plan) {
     std::atomic<int64_t> next{0};
     const auto work = [&]() noexcept {
         constexpr int64_t chunk = 16;
         Workspace ws;
         for (int64_t from; (from = next.fetch_add(chunk)) < count;)
             for (int64_t i = from; i < std::min(count, from + chunk); ++i) {
-                Action* schedule = schedules + i * horizon;
-                std::fill(schedule, schedule + horizon, Action{0, 0, 0});
                 const double nan = std::numeric_limits<double>::quiet_NaN();
-                Result r{nan, nan, nan, nan, 0, OK};
+                const Result blank{nan, nan, nan, nan, 0, OK};
+                Result r = blank;
+                Status status;
                 try {
-                    r.status = search(rooms[i], hours + i * horizon, static_cast<int>(horizon),
-                                      preferences[i], starts[i], static_cast<int>(width), ws,
-                                      schedule, r);
+                    status = plan(i, ws, r);
                 } catch (const std::bad_alloc&) {
-                    r.status = NO_MEMORY;
+                    status = NO_MEMORY;
                 }
+                if (status != OK) r = blank;
+                r.status = status;
                 results[i] = r;
             }
     };
@@ -326,5 +466,54 @@ API int64_t hostel_plan_batch(const Room* rooms, const Hour* hours, const Prefer
     }
     work();
     for (std::thread& t : pool) t.join();
+}
+
+bool valid_call(int64_t count, int64_t horizon, int64_t width, int64_t threads) {
+    return count >= 0 && horizon >= 1 && horizon <= MAX_HOURS && width >= 1 && width <= MAX_BEAM &&
+           threads >= 1 && threads <= 256;
+}
+
+}  // namespace
+
+API int64_t hostel_planner_abi() { return 2; }
+
+// Plans `count` independent rooms. hours and schedules hold `horizon` entries
+// per room. Returns nonzero only when the call itself is malformed.
+API int64_t hostel_plan_batch(const Room* rooms, const Hour* hours, const Preference* preferences,
+                              const Start* starts, int64_t count, int64_t horizon, int64_t width,
+                              int64_t threads, Action* schedules, Result* results) {
+    if (!rooms || !hours || !preferences || !starts || !schedules || !results ||
+        !valid_call(count, horizon, width, threads))
+        return BAD_INPUT;
+    std::fill_n(schedules, count * horizon, Action{0, 0, 0});
+    for_each_room(count, threads, results, [&](int64_t i, Workspace& ws, Result& r) {
+        return search(rooms[i], hours + i * horizon, static_cast<int>(horizon), preferences[i],
+                      starts[i], static_cast<int>(width), ws, schedules + i * horizon, r);
+    });
+    return OK;
+}
+
+// As above for rooms with `people` roommates each. preferences and discomfort
+// hold `people` entries per room, activities holds horizon * people. The
+// activity inside each Hour is ignored.
+API int64_t hostel_plan_shared_batch(const Room* rooms, const Hour* hours,
+                                     const Preference* preferences, const int64_t* activities,
+                                     const Start* starts, int64_t count, int64_t horizon,
+                                     int64_t people, double fairness, int64_t width,
+                                     int64_t threads, Action* schedules, double* discomfort,
+                                     Result* results) {
+    if (!rooms || !hours || !preferences || !activities || !starts || !schedules || !discomfort ||
+        !results || !valid_call(count, horizon, width, threads) || people < 1 ||
+        people > MAX_PEOPLE || !within(fairness, 0, 1))
+        return BAD_INPUT;
+    std::fill_n(schedules, count * horizon, Action{0, 0, 0});
+    std::fill_n(discomfort, count * people, std::numeric_limits<double>::quiet_NaN());
+    for_each_room(count, threads, results, [&](int64_t i, Workspace& ws, Result& r) {
+        return search_shared(rooms[i], hours + i * horizon, static_cast<int>(horizon),
+                             preferences + i * people, activities + i * horizon * people,
+                             static_cast<int>(people), starts[i], fairness,
+                             static_cast<int>(width), ws, schedules + i * horizon,
+                             discomfort + i * people, r);
+    });
     return OK;
 }

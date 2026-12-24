@@ -54,6 +54,29 @@ Measured on an AMD Ryzen 7 7435HS laptop (8 cores, 16 threads). Timings vary bet
 - **Why it is faster:** besides being compiled, it computes everything that does not depend on indoor temperature once per hour and action, then reuses it for every beam entry.
 - **Bad data:** each room is checked separately. NaN or out-of-range readings give that room an error status and leave the others unchanged.
 
+### Roommates who want different temperatures
+
+`hostel_cooling/roommates.py` plans one fan, window and curtain for up to four people. Each person has their own target, tolerance and hours for studying, sleeping and being away. The strictest sleeper caps the fan. `fairness` runs from 0 (lowest average discomfort) to 1 (best for whoever is worst off), with 0.5 as the default. The C++ engine includes the same planner. The web app does not use it yet.
+
+```powershell
+python tools/study_roommates.py --output build/roommates.json
+```
+
+This runs two simulated roommates through 20 weeks of real Pilani weather ([Open-Meteo](https://open-meteo.com/), CC BY 4.0). Rooms, people and reactions are simulated. Changes are against planning for the average of the two preferences, with 95% bootstrap intervals over weeks.
+
+| Preferred temperatures | Plan for | Average discomfort | Worst-off person's discomfort | Fan Wh/day |
+|---|---|---:|---:|---:|
+| 3 °C apart | Average preference | 59.6% | 77.5% | 477 |
+| | Cooler person only | +4.3 [2.1, 6.6] | +4.8 [0.2, 10.0] | +42 |
+| | Warmer person only | +6.3 [4.1, 8.9] | +10.7 [5.1, 16.8] | -79 |
+| | Both, fairness 0.5 | -0.3 [-0.9, 0.2] | -0.5 [-1.5, 0.4] | -17 |
+| 5 °C apart | Average preference | 72.1% | 95.3% | 477 |
+| | Both, fairness 0.5 | -4.3 [-5.4, -3.3] | -2.9 [-5.4, -1.0] | -58 |
+
+Planning for one person hurts the other. Averaging preferences works about as well as the fair planner at 3 °C apart, and worse at 5 °C. Pilani heat leaves someone uncomfortable most of the time under every plan.
+
+**Known issue in the one-person planners.** The fuzzy comfort vote stops at 3, reached 4 °C from the target. In hotter rooms the one-person planners see no benefit from the fan and can turn it off. The roommate planner scores discomfort without that limit.
+
 ### Full local-model mode
 
 After setup, double-click **open-project.bat**. It starts or reuses the application in local-model mode and opens your browser automatically. The local server runs in the background. If the offline demo is still running, use `.\open-project.bat -Port 8767` or stop the demo to reuse the default port.

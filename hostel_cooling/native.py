@@ -1,4 +1,4 @@
-"""Optional C++ planner. Same schedules as planner.py, for large batches.
+"""Optional C++ planners. Same results as planner.py and roommates.py, for batches.
 
 Build it once with a C++17 compiler and CMake:
 
@@ -15,6 +15,7 @@ import numpy as np
 
 from .domain import Action
 from .planner import Plan
+from .roommates import SharedPlan
 
 ORIENTATIONS = ("north", "south", "east", "west")
 ACTIVITIES = ("study", "sleep", "away")
@@ -93,11 +94,19 @@ def _load():
             raise RuntimeError("C++ planner is not built. See hostel_cooling/native.py")
         library = ctypes.CDLL(str(LIBRARY))
         library.hostel_planner_abi.restype = ctypes.c_int64
-        if library.hostel_planner_abi() != 1:
+        if library.hostel_planner_abi() != 2:
             raise RuntimeError("C++ planner is out of date. Build it again")
         library.hostel_plan_batch.restype = ctypes.c_int64
         library.hostel_plan_batch.argtypes = (
             [ctypes.c_void_p] * 4 + [ctypes.c_int64] * 4 + [ctypes.c_void_p] * 2
+        )
+        library.hostel_plan_shared_batch.restype = ctypes.c_int64
+        library.hostel_plan_shared_batch.argtypes = (
+            [ctypes.c_void_p] * 5
+            + [ctypes.c_int64] * 3
+            + [ctypes.c_double]
+            + [ctypes.c_int64] * 2
+            + [ctypes.c_void_p] * 3
         )
         _library = library
     return _library
@@ -179,12 +188,72 @@ def plan_batch(rooms, hours, preferences, starts, beam_width=8, threads=None):
     return schedules, results
 
 
-def plan(room, forecast, preference, current=Action(), beam_width=8):
-    """Drop-in replacement for planner.plan."""
+def plan_shared_batch(
+    rooms, hours, people, activities, starts, fairness=0.5, beam_width=8, threads=None
+):
+    """Plan many shared rooms, each with the same number of roommates.
+
+    people has shape (rooms, roommates) and activities (rooms, horizon, roommates),
+    holding indexes into ACTIVITIES. Returns (schedules, discomfort, results).
+    """
+    rooms = np.ascontiguousarray(rooms, ROOM)
+    hours = np.ascontiguousarray(hours, HOUR)
+    people = np.ascontiguousarray(people, PREFERENCE)
+    activities = np.ascontiguousarray(activities, np.int64)
+    starts = np.ascontiguousarray(starts, START)
+    count = len(rooms)
+    if (
+        hours.ndim != 2
+        or people.ndim != 2
+        or rooms.shape != (count,)
+        or starts.shape != (count,)
+        or hours.shape[0] != count
+        or people.shape[0] != count
+        or activities.shape != hours.shape + people.shape[1:]
+    ):
+        raise ValueError("arrays must describe the same rooms, hours and roommates")
+    schedules = np.zeros(hours.shape, SCHEDULE)
+    discomfort = np.zeros(people.shape)
+    results = np.zeros(count, RESULT)
+    if _load().hostel_plan_shared_batch(
+        rooms.ctypes.data,
+        hours.ctypes.data,
+        people.ctypes.data,
+        activities.ctypes.data,
+        starts.ctypes.data,
+        count,
+        hours.shape[1],
+        people.shape[1],
+        fairness,
+        beam_width,
+        threads or os.cpu_count() or 1,
+        schedules.ctypes.data,
+        discomfort.ctypes.data,
+        results.ctypes.data,
+    ):
+        raise ValueError(
+            "horizon, roommates, fairness, beam_width or threads is out of range"
+        )
+    return schedules, discomfort, results
+
+
+def _actions(schedule):
+    return tuple(
+        Action(int(a["fan"]), int(a["half_windows"]) / 2, int(a["curtain"]))
+        for a in schedule
+    )
+
+
+def _check(forecast, beam_width):
     if not 1 <= len(forecast) <= 24:
         raise ValueError("forecast must cover 1 to 24 hours")
     if type(beam_width) is not int or not 1 <= beam_width <= 256:
         raise ValueError("beam_width must be an integer between 1 and 256")
+
+
+def plan(room, forecast, preference, current=Action(), beam_width=8):
+    """Drop-in replacement for planner.plan."""
+    _check(forecast, beam_width)
     schedules, results = plan_batch(
         np.array([room_row(room)], ROOM),
         np.array([[hour_row(c) for c in forecast]], HOUR),
@@ -197,11 +266,43 @@ def plan(room, forecast, preference, current=Action(), beam_width=8):
     if result["status"]:
         raise ValueError(ERRORS[int(result["status"])])
     return Plan(
-        tuple(
-            Action(int(a["fan"]), int(a["half_windows"]) / 2, int(a["curtain"]))
-            for a in schedules[0]
-        ),
+        _actions(schedules[0]),
         float(result["cost"]),
+        int(result["evaluations"]),
+        float(result["lower_bound"]),
+    )
+
+
+def shared_plan(room, forecast, people, current=Action(), fairness=0.5, beam_width=8):
+    """Drop-in replacement for roommates.shared_plan."""
+    _check(forecast, beam_width)
+    if any(len(p.activities) != len(forecast) for p in people):
+        raise ValueError("each person needs one activity per forecast hour")
+    schedules, discomfort, results = plan_shared_batch(
+        np.array([room_row(room)], ROOM),
+        np.array([[hour_row(c) for c in forecast]], HOUR),
+        np.array([[preference_row(p.preference) for p in people]], PREFERENCE),
+        np.array(
+            [
+                [
+                    [ACTIVITIES.index(p.activities[hour]) for p in people]
+                    for hour in range(len(forecast))
+                ]
+            ],
+            np.int64,
+        ),
+        np.array([start_row(forecast[0], current)], START),
+        fairness,
+        beam_width,
+        threads=1,
+    )
+    result = results[0]
+    if result["status"]:
+        raise ValueError(ERRORS[int(result["status"])])
+    return SharedPlan(
+        _actions(schedules[0]),
+        float(result["cost"]),
+        tuple(discomfort[0].tolist()),
         int(result["evaluations"]),
         float(result["lower_bound"]),
     )

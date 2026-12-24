@@ -11,6 +11,7 @@ from hostel_cooling import native
 from hostel_cooling.domain import Action, Conditions, Preference, Room, legal_actions
 from hostel_cooling.optimizer import rollout
 from hostel_cooling.planner import plan
+from hostel_cooling.roommates import Roommate, shared_plan
 
 
 def random_case(rng, hours):
@@ -58,6 +59,18 @@ def random_case(rng, hours):
     return room, rows, preference, current, rng.choice((1, 2, 8, 8, 24, 40))
 
 
+def random_shared_case(rng, hours):
+    room, rows, _, current, beam = random_case(rng, hours)
+    people = [
+        Roommate(
+            random_case(rng, 1)[2],
+            tuple(rng.choice(native.ACTIVITIES) for _ in range(hours)),
+        )
+        for _ in range(rng.randint(1, 4))
+    ]
+    return room, rows, people, current, rng.choice((0, 0.5, 1, rng.random())), beam
+
+
 def outcome(planner, case):
     try:
         return planner(*case)
@@ -101,6 +114,49 @@ class NativePlannerTests(unittest.TestCase):
             with self.subTest(case=number):
                 solved += self.assert_same(random_case(rng, rng.choice((1, 2, 3, 6))))
         self.assertGreater(solved, 75)
+
+    def test_random_shared_rooms_match_reference(self):
+        rng = random.Random(425)
+        solved = 0
+        for number in range(80):
+            case = random_shared_case(rng, rng.choice((1, 2, 4)))
+            with self.subTest(case=number):
+                expected = outcome(shared_plan, case)
+                actual = outcome(native.shared_plan, case)
+                if expected is None:
+                    self.assertIsNone(actual)
+                    continue
+                solved += 1
+                self.assertEqual(actual.actions, expected.actions)
+                self.assertEqual(actual.evaluations, expected.evaluations)
+                np.testing.assert_allclose(
+                    (actual.cost, actual.lower_bound, *actual.discomfort),
+                    (expected.cost, expected.lower_bound, *expected.discomfort),
+                    rtol=0,
+                    atol=1e-9,
+                )
+        self.assertGreater(solved, 40)
+
+    def test_shared_batch_rejects_bad_people(self):
+        people = np.array([[native.preference_row(Preference())] * 2] * 3, native.PREFERENCE)
+        arrays = [
+            np.array([native.room_row(Room())] * 3, native.ROOM),
+            np.array([[native.hour_row(Conditions())] * 2] * 3, native.HOUR),
+            people,
+            np.zeros((3, 2, 2), np.int64),
+            np.array([native.start_row(Conditions())] * 3, native.START),
+        ]
+        people["tolerance_c"][0, 1] = np.nan
+        arrays[3][2, 1, 1] = 3
+        _, discomfort, results = native.plan_shared_batch(*arrays)
+        self.assertEqual(results["status"].tolist(), [1, 0, 1])
+        self.assertEqual(np.isnan(discomfort).all(axis=1).tolist(), [True, False, True])
+        for fairness in (-0.1, 1.1, float("nan")):
+            with self.assertRaises(ValueError):
+                native.plan_shared_batch(*arrays, fairness=fairness)
+        arrays[3] = arrays[3][:, :, :1]
+        with self.assertRaises(ValueError):
+            native.plan_shared_batch(*arrays)
 
     def test_full_day_matches_reference(self):
         rng = random.Random(423)
