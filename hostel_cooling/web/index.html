@@ -5,7 +5,9 @@
     <meta name="viewport" content="width=device-width,initial-scale=1" />
     <title>Hostel Cooling Lab</title>
     <link rel="stylesheet" href="/style.css" />
+    <link rel="stylesheet" href="/weather.css" />
     <script src="/app.js" defer></script>
+    <script src="/weather.js" defer></script>
   </head>
   <body>
     <aside class="sidebar">
@@ -111,6 +113,21 @@
                   aria-live="polite"
                   hidden
                 ></p>
+                <details id="weather" class="room-inputs">
+                  <summary>Use a city forecast</summary>
+                  <p class="small muted">Search sends your city to Open-Meteo. Planning sends the selected coordinates and fills outdoor readings and local time. Room simulation runs locally.</p>
+                  <form id="city-search">
+                    <label>City<input id="city-query" required minlength="2" maxlength="100" /></label>
+                    <button>Search</button>
+                  </form>
+                  <div id="city-choice" hidden>
+                    <label>Location<select id="city-list"></select></label>
+                    <button type="button" id="city-plan">Plan 12 hours</button>
+                  </div>
+                  <p role="status" class="small" id="city-status"></p>
+                  <div id="city-results"></div>
+                  <a href="https://open-meteo.com/" target="_blank" rel="noopener noreferrer">Weather by Open-Meteo</a>
+                </details>
                 <details class="room-inputs" open>
                   <summary>
                     Edit room conditions
@@ -621,6 +638,82 @@
           <p id="experiment-status" aria-live="polite" class="small"></p>
           <a id="experiment-report" target="_blank" rel="noopener" hidden>Open latest comparison report ↗</a>
           <div id="results-meta" class="small muted"></div>
+          <article class="card results-card" id="tradeoff-card" aria-labelledby="tradeoff-heading" hidden>
+            <h2 id="tradeoff-heading">Fan electricity and thermal comfort</h2>
+            <p class="small muted">
+              Each dot is a method from the submitted study. Lower and farther left means less
+              discomfort and less fan electricity.
+            </p>
+            <div class="study-chart">
+              <div class="small muted">Occupied time outside the modeled comfort range (%)</div>
+              <div id="tradeoff-plot"></div>
+              <div class="small muted study-axis-label">Daily fan electricity (watt-hours)</div>
+              <p class="small study-chart-key">
+                <span><i class="study-dot project"></i>Project controller</span>
+                <span><i class="study-dot fixed"></i>Fixed schedule</span>
+                <span><i class="study-dot"></i>Other methods</span>
+              </p>
+            </div>
+            <p class="small" id="tradeoff-summary"></p>
+          </article>
+          <article class="card results-card" aria-labelledby="accuracy-heading">
+            <h2 id="accuracy-heading">How more room data affects prediction accuracy</h2>
+            <p class="small muted">
+              Move the slider to see how far off the next 15-minute temperature forecast is
+              as the room model gets more data. Lower error means better predictions.
+            </p>
+            <div class="accuracy-chart">
+              <div class="small muted">Temperature prediction error (°C)</div>
+              <div id="accuracy-plot"></div>
+              <div class="small muted accuracy-axis-label">15-minute intervals used to fit the model</div>
+              <p class="small muted">
+                <span class="forecast-key suggested">Fitted room model</span>
+                <span class="forecast-key">Assume temperature stays the same</span>
+              </p>
+              <label for="accuracy-data-size">Amount of room data</label>
+              <input id="accuracy-data-size" type="range" min="0" max="6" value="0" />
+              <output id="accuracy-reading" for="accuracy-data-size" aria-live="polite"></output>
+            </div>
+            <p class="small muted">
+              Every fit is tested on the same 269 later intervals from the simulated room.
+              The graph uses root mean square error, which gives larger misses more weight.
+            </p>
+          </article>
+          <article class="card results-card" aria-labelledby="replay-heading">
+            <h2 id="replay-heading">A day in the hostel room</h2>
+            <p class="small muted">
+              Replay day 1 of the first simulated weather scenario. Both methods start in
+              the same room and face the same weather and student activity.
+            </p>
+            <div class="study-chart">
+              <div class="small muted">Indoor temperature at the end of each hour (°C)</div>
+              <div id="replay-plot"></div>
+              <div class="small muted study-axis-label">Hour starting at</div>
+              <p class="small study-chart-key">
+                <span class="forecast-key suggested">Project controller</span>
+                <span class="forecast-key">Fixed schedule</span>
+              </p>
+              <label for="replay-hour">Choose an hour</label>
+              <input id="replay-hour" type="range" min="0" max="23" value="20" />
+              <output class="replay-readout" id="replay-context" for="replay-hour" aria-live="polite"></output>
+            </div>
+            <div class="forecast-comparison">
+              <div class="forecast-option reference">
+                <span>Fixed schedule</span>
+                <strong id="replay-fixed-temperature"></strong>
+                <p class="small" id="replay-fixed-settings"></p>
+              </div>
+              <div class="forecast-option">
+                <span>Project controller</span>
+                <strong id="replay-project-temperature"></strong>
+                <p class="small" id="replay-project-settings"></p>
+              </div>
+            </div>
+            <p class="small muted">
+              Settings are shown at the start of the hour. Temperatures and fan electricity
+              show what happened by the end of the hour.
+            </p>
+          </article>
           <div class="card results-card">
             <div class="card-top">
               <h2>Comfort and fan electricity in the submitted study</h2>
@@ -775,10 +868,20 @@
               </div>
               <p id="privacy-status" class="small" aria-live="polite"></p>
             </article>
-            <article class="card">
+            <article class="card" id="field-trial-plan">
               <h2>Testing in real rooms</h2>
               <p>
-                A field trial would compare fan meter readings and comfort feedback from students who opt in.
+                Compare the fixed schedule and the project controller in the same hostel rooms
+                during comparable periods. Alternate which method each room tries first.
+              </p>
+              <ul>
+                <li>Log indoor temperature and humidity every 15 minutes and record outdoor conditions.</li>
+                <li>Meter fan electricity separately and record whether the room is occupied.</li>
+                <li>Ask students who opt in how comfortable they feel while studying or sleeping.</li>
+              </ul>
+              <p class="small muted">
+                Compare daily fan electricity and comfort ratings together. The dashboard’s current
+                energy and comfort results describe simulated rooms.
               </p>
             </article>
           </div>

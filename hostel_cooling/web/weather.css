@@ -1,0 +1,11 @@
+﻿#weather form, #city-choice:not([hidden]) {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  gap: 8px;
+  align-items: end;
+  margin-block: 12px;
+}
+#weather :is(select, input) { width: 100%; min-width: 0; }
+#city-results { overflow: auto; }
+#city-results table { font-size: 13px; width: 100%; }
+#city-results :is(th, td, caption) { white-space: normal; text-align: left; padding: 6px 3px; }

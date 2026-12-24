@@ -3,7 +3,9 @@ import re
 import threading
 import tempfile
 import secrets
-from dataclasses import asdict
+from dataclasses import asdict, replace
+from .planner import plan
+from .optimizer import rollout
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import urlsplit
@@ -53,6 +55,63 @@ FINAL_RUN_FILES = (
     "Hostel_Cooling_Project_Report.pdf",
     "presentation_data.json",
 )
+
+
+def weather_plan(data, defaults, preference, routine):
+    from .weather import fetch_forecast
+
+    hours = data.get("hours", 12)
+    if type(hours) is not int or not 1 <= hours <= 24:
+        raise ValueError("hours must be an integer from 1 to 24")
+    raw = dict(data.get("conditions", {}))
+    auto = raw.get("activity") == "auto"
+    if auto:
+        raw.pop("activity")
+    room = Room(**{**defaults, **data.get("room", {})})
+    current = Action(**data.get("current", {}))
+    preference = preference.patched(data.get("preference", {}))
+    conditions, times, timezone = fetch_forecast(
+        data["latitude"], data["longitude"], Conditions(**raw), hours
+    )
+    if auto:
+        conditions = [
+            replace(
+                c,
+                activity=routine(c.hour, datetime.fromisoformat(time).weekday())[
+                    "activity"
+                ],
+            )
+            for c, time in zip(conditions, times, strict=True)
+        ]
+    result = plan(room, conditions, preference, current)
+    state = conditions[0]
+    rows = []
+    for c, time, action in zip(conditions, times, result.actions, strict=True):
+        start = replace(c, indoor_c=state.indoor_c, rh=state.rh)
+        _, state = rollout(room, start, preference, action, current)
+        rows.append(
+            {
+                "time": time,
+                "activity": c.activity,
+                "outdoor_c": c.outdoor_c,
+                "outdoor_rh": c.outdoor_rh,
+                "solar_w_m2": c.solar_w_m2,
+                "wind_ms": c.wind_ms,
+                "rain": c.rain,
+                "action": asdict(action),
+                "end_indoor_c": state.indoor_c,
+                "end_rh": state.rh,
+                "fan_wh": room.fan_w[action.fan],
+            }
+        )
+        current = action
+    return dict(
+        timezone=timezone,
+        rows=rows,
+        cost=result.cost,
+        evaluations=result.evaluations,
+        lower_bound=result.lower_bound,
+    )
 
 
 def forecast(room, conditions, action):
@@ -255,6 +314,11 @@ def serve(port=8765, backend=None):
                     ):
                         return self.send_file(directory, name, RUN_FILES)
                 static = {
+                    "/weather.js": (
+                        WEB / "weather.js",
+                        "application/javascript; charset=utf-8",
+                    ),
+                    "/weather.css": (WEB / "weather.css", "text/css; charset=utf-8"),
                     "/": (WEB / "index.html", "text/html; charset=utf-8"),
                     "/project-overview.pdf": (
                         WEB.parent / "resources" / "Hostel_Cooling_Overview.pdf",
@@ -311,6 +375,32 @@ def serve(port=8765, backend=None):
                 if not isinstance(data, dict):
                     raise ValueError("JSON object required")
                 path = urlsplit(self.path).path
+                if path == "/api/places":
+                    from .weather import search_places
+
+                    return self.send({"places": search_places(data["query"])})
+                if path == "/api/weather-plan":
+                    saved = selected_room(self.participant)
+                    preference = Preference().patched(
+                        memory.profile(self.participant)["preference"]
+                    )
+
+                    def routine(hour, weekday):
+                        return memory.routine(
+                            self.participant,
+                            hour,
+                            weekday,
+                            ROOT / "models" / "routine_model.json",
+                        )
+
+                    return self.send(
+                        weather_plan(
+                            data,
+                            saved["selected_room"] if saved else {},
+                            preference,
+                            routine,
+                        )
+                    )
                 if path == "/api/envelope":
                     from .envelope import estimate_envelope
 

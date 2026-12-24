@@ -5,7 +5,7 @@ from .physics import step
 from .comfort import fuzzy_vote
 
 
-def objective(room, c, p, action, current=Action(), horizon=4):
+def rollout(room, c, p, action, current=Action(), horizon=4):
     cost = 0
     for _ in range(horizon):
         c, heat = step(room, c, action)
@@ -27,7 +27,11 @@ def objective(room, c, p, action, current=Action(), horizon=4):
         + abs(action.window - current.window)
         + abs(action.curtain - current.curtain)
     )
-    return cost
+    return cost, c
+
+
+def objective(room, c, p, action, current=Action(), horizon=4):
+    return rollout(room, c, p, action, current, horizon)[0]
 
 
 def optimize(

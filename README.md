@@ -19,6 +19,18 @@ On Windows with Python 3.11+, run these commands from the checkout:
 
 The demo includes recommendations, 15-minute room simulation, explicit-phrase preference memory, pilot CSV calibration and the submitted comparison. A new full study and the interactive generic LLM controller require a model. On other operating systems, install `requirements.txt` and run `python -m hostel_cooling serve --backend offline`.
 
+### Offline forecast comparison
+
+Run a standalone synthetic six-hour example from the checkout with Python 3.11+.
+
+```powershell
+python -m hostel_cooling.replay --horizon 4 --beam-width 8
+```
+
+Both controllers start in the same room and apply one action per hour. The exact one-hour controller checks every legal action. The rolling planner anticipates the student's return at 18:00 and sunset, assumes current weather persists, and replans each hour. It misses the outdoor warming at 18:00. Try `--beam-width 1` to reduce search work or `--horizon 1` to reproduce the baseline.
+
+Compare lower realized cost (including switching), fan Wh and higher modeled comfort (0–100, occupied quarter-hours only). Each evaluation scores one hourly action from one candidate state. Each forecast's lower bound and cost bracket its optimal predicted cost. This separate simulation provides no measured savings or student feedback.
+
 ### Full local-model mode
 
 After setup, double-click **open-project.bat**. It starts or reuses the application in local-model mode and opens your browser automatically. The local server runs in the background. If the offline demo is still running, use `.\open-project.bat -Port 8767` or stop the demo to reuse the default port.
@@ -158,3 +170,7 @@ python tests/browser_smoke.py
 ```
 
 Run the browser check against a running dashboard. It creates and erases unique test aliases and writes screenshots to `build/browser-smoke/`. Set `COOLING_TEST_REQUIRE_LLM=1` to require live inference. GitHub CI runs the software and model checks on Windows and Linux and exercises the offline browser workflow on Linux. Large model resources are pinned by revision, release and SHA256.
+
+## Optional city forecast
+
+Open **Use a city forecast**, search for a city, choose a location and click **Plan 12 hours**. Search sends the query to Open-Meteo and planning sends coordinates. The first forecast hour fills outdoor inputs and local time. Forecast wind is for open ground at 10 m, so the room model uses half of it, capped at 15 m/s. The half is an assumed shelter factor, not a measured one. Each row shows suggested settings and simulated end-of-hour readings for the selected activity. Indoor readings stay local. Run the plan again after edits.

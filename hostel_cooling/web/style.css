@@ -1127,6 +1127,85 @@ footer span {
   fill: var(--muted);
   font-size: 10px;
 }
+.accuracy-chart,
+.study-chart {
+  max-width: 660px;
+  margin: 16px 0;
+}
+#accuracy-plot svg,
+.study-chart svg {
+  display: block;
+  width: 100%;
+  height: auto;
+}
+#accuracy-plot text,
+.study-chart svg text {
+  fill: var(--muted);
+  font-size: 13px;
+}
+.accuracy-axis-label,
+.study-axis-label {
+  text-align: center;
+}
+.accuracy-chart .forecast-key {
+  display: inline-block;
+  margin-right: 14px;
+}
+#accuracy-data-size,
+#replay-hour {
+  display: block;
+  width: 100%;
+  margin: 7px 0;
+  accent-color: #2a694e;
+}
+#accuracy-reading,
+.replay-readout {
+  font-size: 14px;
+  font-weight: 600;
+}
+.accuracy-selected {
+  fill: #2a694e;
+  stroke: white;
+  stroke-width: 1.5;
+}
+.study-chart-key {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px 14px;
+  margin: 8px 0 16px;
+}
+.study-dot {
+  fill: #77857b;
+  stroke: #fff;
+  stroke-width: 1;
+}
+.study-dot.fixed {
+  fill: #556c83;
+}
+.study-dot.project {
+  fill: #2a694e;
+}
+i.study-dot {
+  display: inline-block;
+  width: 8px;
+  height: 8px;
+  margin-right: 5px;
+  border-radius: 50%;
+  background: #77857b;
+}
+i.study-dot.fixed {
+  background: #556c83;
+}
+i.study-dot.project {
+  background: #2a694e;
+}
+.replay-marker {
+  stroke: #996735;
+  stroke-width: 1.5;
+}
+#field-trial-plan li {
+  margin-bottom: 6px;
+}
 .forecast-readings {
   margin-bottom: 10px;
   font-size: 12px;

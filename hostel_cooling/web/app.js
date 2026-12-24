@@ -271,6 +271,183 @@ function svgElement(tag, attributes, content) {
   if (content !== undefined) node.textContent = content;
   return node;
 }
+function roomAccuracyChart() {
+  // These fits use chronological prefixes of data/noisy_pilot.csv and the same held-out intervals.
+  const readings = [
+    [24, 0.2746],
+    [48, 0.1818],
+    [96, 0.1801],
+    [192, 0.1801],
+    [384, 0.1801],
+    [672, 0.1792],
+    [1074, 0.1801],
+  ];
+  const baseline = 0.2327;
+  const slider = $("accuracy-data-size");
+  slider.max = readings.length - 1;
+  const plot = svgElement("svg", {
+    viewBox: "0 0 440 182",
+    role: "img",
+    "aria-label": "Prediction error drops from 0.275°C with 24 intervals to about 0.180°C with 96 and then stays close to that level.",
+  });
+  const x = (count) => 43 + (count / 1100) * 376;
+  const y = (error) => 149 - ((error - 0.16) / 0.14) * 135;
+  for (const tick of [0.16, 0.20, 0.24, 0.28]) {
+    plot.append(
+      svgElement("line", { x1: x(0), x2: x(1100), y1: y(tick), y2: y(tick), class: "forecast-gridline" }),
+      svgElement("text", { x: 36, y: y(tick) + 4, "text-anchor": "end" }, tick.toFixed(2)),
+    );
+  }
+  for (const tick of [0, 200, 400, 600, 800, 1000]) {
+    plot.append(svgElement("text", { x: x(tick), y: 171, "text-anchor": "middle" }, tick.toLocaleString("en-US")));
+  }
+  plot.append(
+    svgElement("line", { x1: x(0), x2: x(1100), y1: y(baseline), y2: y(baseline), class: "forecast-line fixed" }),
+    svgElement("polyline", {
+      class: "forecast-line",
+      points: readings.map(([count, error]) => `${x(count)},${y(error)}`).join(" "),
+    }),
+  );
+  for (const [count, error] of readings) {
+    const point = svgElement("circle", { cx: x(count), cy: y(error), r: 3, class: "forecast-point" });
+    point.append(svgElement("title", {}, `${count.toLocaleString("en-US")} intervals, ${error.toFixed(3)}°C error`));
+    plot.append(point);
+  }
+
+  const selected = svgElement("circle", { r: 6, class: "accuracy-selected" });
+  plot.append(selected);
+  $("accuracy-plot").replaceChildren(plot);
+  function selectReading() {
+    const [count, error] = readings[slider.valueAsNumber];
+    selected.setAttribute("cx", x(count));
+    selected.setAttribute("cy", y(error));
+    const label = `${count.toLocaleString("en-US")} intervals · ${error.toFixed(3)}°C error`;
+    slider.setAttribute("aria-valuetext", label);
+    $("accuracy-reading").value = label;
+  }
+  slider.addEventListener("input", selectReading);
+  selectReading();
+}
+roomAccuracyChart();
+
+function studyPlot(xTicks, yTicks, x, y, description, formatX = String) {
+  const plot = svgElement("svg", { viewBox: "0 0 440 182", role: "img", "aria-label": description });
+  for (const tick of yTicks) {
+    plot.append(
+      svgElement("line", {
+        x1: x(xTicks[0]), x2: x(xTicks.at(-1)), y1: y(tick), y2: y(tick),
+        class: "forecast-gridline",
+      }),
+      svgElement("text", { x: 34, y: y(tick) + 4, "text-anchor": "end" }, String(tick)),
+    );
+  }
+  for (const tick of xTicks) {
+    plot.append(svgElement("text", { x: x(tick), y: 170, "text-anchor": "middle" }, formatX(tick)));
+  }
+  return plot;
+}
+
+function showTradeoff(rows, fixed, project) {
+  $("tradeoff-card").hidden = !fixed || !project;
+  if (!fixed || !project) return;
+
+  const maxEnergy = Math.max(100, Math.ceil(Math.max(...rows.map((r) => r.fan_wh_day)) / 100) * 100);
+  const low = Math.floor(Math.min(...rows.map((r) => r.comfort_violation_pct)) / 10) * 10;
+  const high = Math.ceil(Math.max(...rows.map((r) => r.comfort_violation_pct)) / 10) * 10;
+  const x = (energy) => 43 + 372 * energy / maxEnergy;
+  const y = (discomfort) => 149 - 130 * (discomfort - low) / Math.max(10, high - low);
+  const xTicks = Array.from({ length: 6 }, (_, i) => Math.round(i * maxEnergy / 5));
+  const yTicks = Array.from({ length: (high - low) / 10 + 1 }, (_, i) => low + 10 * i);
+  const summary = "Project controller: " + project.fan_wh_day.toFixed(1) + " watt-hours per day and " +
+    project.comfort_violation_pct.toFixed(1) + "% outside the modeled comfort range. Fixed schedule: " +
+    fixed.fan_wh_day.toFixed(1) + " watt-hours per day and " + fixed.comfort_violation_pct.toFixed(1) + "%.";
+  const plot = studyPlot(xTicks, yTicks, x, y, summary);
+  for (const row of [...rows.filter((r) => r !== fixed && r !== project), fixed, project]) {
+    const group = row === fixed ? "fixed" : row === project ? "project" : "";
+    const point = svgElement("circle", {
+      cx: x(row.fan_wh_day), cy: y(row.comfort_violation_pct),
+      r: group ? 6 : 4, class: "study-dot " + group,
+    });
+    point.append(svgElement("title", {}, row.label + ": " + row.fan_wh_day.toFixed(1) +
+      " watt-hours per day, " + row.comfort_violation_pct.toFixed(1) + "% outside the comfort range"));
+    plot.append(point);
+  }
+  $("tradeoff-plot").replaceChildren(plot);
+  $("tradeoff-summary").textContent = summary;
+}
+
+function roomReplay() {
+  // Submitted trajectories.csv, scenario 11, day 1. Each hour contains both matched controller runs.
+  const hours = [
+    [25.7, "sleep", [28.6, 1, 1.0, 0, 18.0], [28.6, 0, 1.0, 0, 0.0]],
+    [25.6, "sleep", [28.2, 1, 1.0, 0, 18.0], [28.3, 0, 0.5, 0, 0.0]],
+    [24.7, "sleep", [27.8, 1, 1.0, 0, 18.0], [28.0, 0, 0.0, 0, 0.0]],
+    [25.3, "sleep", [27.4, 1, 1.0, 0, 18.0], [27.8, 0, 0.0, 0, 0.0]],
+    [25.1, "sleep", [27.2, 1, 1.0, 0, 18.0], [27.7, 0, 0.0, 0, 0.0]],
+    [25.4, "sleep", [27.0, 1, 1.0, 0, 18.0], [27.6, 0, 0.0, 0, 0.0]],
+    [26.1, "sleep", [27.1, 1, 1.0, 0, 18.0], [27.7, 0, 0.0, 0, 0.0]],
+    [27.1, "study", [27.5, 2, 1.0, 0, 38.0], [27.9, 0, 0.0, 0, 0.0]],
+    [28.5, "study", [27.9, 2, 0.0, 1, 38.0], [28.4, 0, 0.0, 0, 0.0]],
+    [29.9, "away", [28.2, 0, 0.0, 1, 0.0], [28.9, 0, 0.0, 0, 0.0]],
+    [31.4, "away", [28.6, 0, 0.0, 1, 0.0], [29.5, 0, 0.0, 0, 0.0]],
+    [31.5, "away", [29.0, 0, 0.0, 1, 0.0], [30.2, 0, 0.0, 0, 0.0]],
+    [32.9, "away", [29.7, 0, 0.0, 1, 0.0], [31.7, 0, 0.0, 0, 0.0]],
+    [33.6, "away", [30.4, 0, 0.0, 1, 0.0], [33.0, 0, 0.0, 0, 0.0]],
+    [34.3, "away", [31.0, 0, 0.0, 1, 0.0], [34.1, 0, 0.0, 0, 0.0]],
+    [34.3, "away", [31.5, 0, 0.0, 1, 0.0], [34.9, 0, 0.0, 0, 0.0]],
+    [33.9, "away", [31.8, 0, 0.0, 1, 0.0], [35.3, 0, 0.0, 0, 0.0]],
+    [33.8, "study", [32.2, 2, 0.0, 1, 38.0], [35.5, 1, 0.0, 0, 18.0]],
+    [33.1, "study", [32.5, 2, 0.0, 1, 38.0], [35.5, 1, 0.0, 0, 18.0]],
+    [31.9, "study", [32.6, 2, 0.0, 0, 38.0], [35.3, 1, 0.0, 0, 18.0]],
+    [31.1, "study", [32.5, 2, 1.0, 0, 38.0], [35.1, 1, 0.0, 0, 18.0]],
+    [29.4, "study", [32.2, 2, 1.0, 0, 38.0], [34.7, 1, 0.0, 0, 18.0]],
+    [28.1, "study", [31.8, 2, 1.0, 0, 38.0], [34.3, 1, 0.0, 0, 18.0]],
+    [26.7, "sleep", [31.2, 1, 1.0, 0, 18.0], [33.8, 0, 0.0, 0, 0.0]],
+  ];
+  const hourLabel = (hour) => String(hour).padStart(2, "0") + ":00";
+  const temperatures = hours.flatMap((hour) => [hour[2][0], hour[3][0]]);
+  const low = 2 * Math.floor(Math.min(...temperatures) / 2);
+  const high = 2 * Math.ceil(Math.max(...temperatures) / 2);
+  const x = (hour) => 43 + 372 * hour / 23;
+  const y = (temperature) => 149 - 130 * (temperature - low) / (high - low);
+  const yTicks = Array.from({ length: (high - low) / 2 + 1 }, (_, i) => low + 2 * i);
+  const plot = studyPlot([0, 6, 12, 18, 23], yTicks, x, y,
+    "Hourly indoor temperatures under the fixed schedule and project controller. The time slider gives both readings.", hourLabel);
+  for (const [index, className] of [[2, "forecast-line fixed"], [3, "forecast-line"]]) {
+    plot.append(svgElement("polyline", {
+      class: className,
+      points: hours.map((hour, indexInDay) => x(indexInDay) + "," + y(hour[index][0])).join(" "),
+    }));
+  }
+  const marker = svgElement("line", { y1: y(low), y2: y(high), class: "replay-marker" });
+  plot.append(marker);
+  $("replay-plot").replaceChildren(plot);
+
+  const slider = $("replay-hour");
+  function selectHour() {
+    const hour = slider.valueAsNumber;
+    const [outside, activity, fixed, project] = hours[hour];
+    const end = hourLabel(hour + 1);
+    const time = hourLabel(hour) + "–" + end;
+    const activities = { sleep: "Sleeping", study: "Studying", away: "Away" };
+    marker.setAttribute("x1", x(hour));
+    marker.setAttribute("x2", x(hour));
+    slider.setAttribute("aria-valuetext", time);
+    $("replay-context").value = time + " · " + activities[activity] + " · " + outside.toFixed(1) + "°C outside at the start";
+    for (const [method, reading] of [["fixed", fixed], ["project", project]]) {
+      const [temperature, fan, window, curtain, energy] = reading;
+      const fanLevel = ["off", "low", "medium", "high"][fan];
+      $("replay-" + method + "-temperature").textContent = temperature.toFixed(1) + "°C";
+      $("replay-" + method + "-settings").textContent = "Fan " + fanLevel + " · Window " +
+        WINDOW_POSITIONS[window * 2].toLowerCase() + " · Curtains " + (curtain ? "closed" : "open") +
+        " · " + energy + " watt-hours of fan electricity";
+    }
+  }
+  slider.addEventListener("input", selectHour);
+  selectHour();
+}
+roomReplay();
+
 function forecastChart(result, initial) {
   const start = { minutes: 0, temperature_c: initial.indoor_c, rh: initial.rh };
   const readings = [start, ...result.trajectory];
@@ -531,6 +708,7 @@ async function loadResults() {
     const fixed = summary.rows.find((r) => r.method === "fixed");
     const project = summary.rows.find((r) => r.method === "ours");
     $("study-takeaways").hidden = !fixed || !project;
+    showTradeoff(summary.rows, fixed, project);
     if (fixed && project) {
       const change = 100 * (project.fan_wh_day / fixed.fan_wh_day - 1);
       const discomfort = project.comfort_violation_pct - fixed.comfort_violation_pct;
