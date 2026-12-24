@@ -1,10 +1,35 @@
-# Hostel Cooling Project
+# Hostel Cooling AI
 
-Complete simulated research project for **CE F417: Applications of AI in Civil Engineering** and **CE F423: Green Buildings and Energy Conservation**.
+Many hostel rooms in India have a fan, a window and a curtain, but no air conditioner. This project plans how to use them hour by hour: it learns what each student likes, predicts how the room will heat up, and balances comfort against electricity.
 
-The system uses an **actual locally running Qwen3-4B transformer**, persistent activity-specific preferences, a calibrated RC room model, fuzzy comfort and a genetic optimizer to recommend fan, window and curtain settings. It includes saved trained models and both courses' complete baseline sets, including the actual generic LLM baseline.
+![Live view of 300 simulated rooms carrying on while the server is stopped](docs/images/live-demo.jpg)
 
-The approved study uses simulated room and occupant data. Model inference, training, calibration, application behavior and exported computations are real. Synthetic comfort/acceptance outcomes are not presented as measured student results.
+*300 simulated rooms following their last plan while the server is stopped. Run it with `python tools/live_demo.py` after building the C++ planner.*
+
+```mermaid
+flowchart LR
+    S[Student's message] --> L[Local language model] --> C[Student confirms] --> P[Preferences]
+    W[Weather forecast] --> E[C++ planner]
+    P --> E
+    R[Room agents] -- readings --> F[Room service] --> J[(Crash-safe log)]
+    F --> E -- 12-hour plans --> R
+```
+
+| Part | What it does | Checked by |
+|---|---|---|
+| [C++ planner](native/planner.cpp) | Plans 12 hours for one room in under 0.2 ms, 345 to 503 times faster than the Python version | Identical results to Python on 7,200 random cases, plus memory and thread sanitizers |
+| [Room service](hostel_cooling/fleet.py) | Handles 10,000 connected rooms on one laptop | A load test that kills the server: none of 254,616 acknowledged readings was lost |
+| [Fault simulator](tools/simulate_faults.py) | Replays random power cuts, broken connections and restarts from a seed | Found two real data-loss bugs; catches 12 of 14 planted ones |
+| [Roommate planning](hostel_cooling/roommates.py) | Balances up to four people who want different temperatures | 20 simulated weeks of real Pilani weather |
+| [Language model](hostel_cooling/local_model.py) | Turns a message into preferences with Qwen3-4B, on your own computer | 24 test phrases, 17 understood exactly, so the student confirms every change |
+
+The language model never controls anything. It only proposes preferences, and every fan, window and curtain setting comes from a fixed list of allowed actions.
+
+**All rooms, students and savings here are simulated.** Nothing has been tested in a real hostel. Read about [the fault that changed the study's main result](#corrected-the-fan-switched-off-in-extreme-heat) before quoting any energy number.
+
+More: [room service design](docs/ROOM_SERVICE.md) · [methods](docs/METHODS.md) · [literature](docs/LITERATURE.md)
+
+This began as a project for **CE F417: Applications of AI in Civil Engineering** and **CE F423: Green Buildings and Energy Conservation**. The submitted study, models and course baselines are kept in the repository.
 
 ## Start the complete application
 
@@ -46,12 +71,13 @@ python tools/bench_planner.py --rooms 10000
 |---|---:|---:|
 | One plan, one thread | 62 ms | 0.17 ms |
 | Plans per second, 16 threads | not measured | about 80,000 |
-| 10,000 rooms, replanned hourly for 24 hours | not measured | about 4 s |
+| 10,000 rooms, replanned hourly for 24 hours | not measured | 3 to 4 s |
 
-Measured on an AMD Ryzen 7 7435HS laptop (8 cores, 16 threads). Timings vary between runs; the one-thread speedup was 345 and 363 times in two runs. The rooms are synthetic and share the planner's own model and a perfect forecast, so this measures speed, not savings or comfort.
+Measured on an AMD Ryzen 7 7435HS laptop (8 cores, 16 threads). Timings vary between runs: over four runs the one-thread speedup was 345 to 503 times, and 16 threads made 80,000 to 93,000 plans a second. The rooms are synthetic and share the planner's own model and a perfect forecast, so this measures speed, not savings or comfort.
 
 - **Same answers:** 4,800 random rooms and 2,400 random shared rooms were compared with the Python planners. All 6,994 solved cases gave the same schedule and cost to the last bit, and both rejected the other 206.
 - **Why it is faster:** besides being compiled, it computes everything that does not depend on indoor temperature once per hour and action, then reuses it for every beam entry.
+- **Memory and thread checks:** `native/check.cpp` feeds the engine random and damaged input. GitHub runs it under address, undefined-behaviour and thread sanitizers.
 - **Bad data:** each room is checked separately. NaN or out-of-range readings give that room an error status and leave the others unchanged.
 
 ### Roommates who want different temperatures
@@ -85,21 +111,23 @@ python tools/load_fleet.py --rooms 10000
 python tools/simulate_faults.py --seeds 1000
 ```
 
+To watch it, run `python tools/live_demo.py` and open `http://127.0.0.1:8780`. The page shows 300 simulated rooms and lets you stop the server and start it again.
+
 The load test runs the server and 10,000 simulated rooms on one laptop, each with its own connection and a reading every 5 seconds:
 
 | Phase | Readings/s | Answered within (half / 99%) | All rooms back after |
 |---|---:|---:|---:|
-| Normal running | 2,000 | 8 / 203 ms | |
-| Every room reconnects at once | 1,740 | 8 / 326 ms | 12 s |
-| Server killed and restarted | 1,680 | 8 / 898 ms | 13 s |
+| Normal running | 2,000 | 9 / 180 ms | |
+| Every room reconnects at once | 1,520 | 9 / 1,270 ms | 23 s |
+| Server killed and restarted | 1,510 | 9 / 1,360 ms | 20 s |
 
-- **Nothing acknowledged was lost:** all 256,762 readings acknowledged in that run were still there after the kill. The restarted server took 1.6 s to start and reload its log.
-- **Limit:** with 2,000 rooms sending faster, one server handled about 8,000 readings a second. Half the answers then took up to 0.2 s.
+- **Nothing acknowledged was lost:** all 254,616 readings acknowledged in that run were still there after the kill. The restarted server took 1.6 s to start and reload its log.
+- **Limit:** with 2,000 rooms sending faster, one server handled 8,000 to 10,000 readings a second. Half the answers then took up to 0.2 s.
 - **Faults:** the simulator runs the real server and rooms through power cuts, half-written files, broken connections, restarts and bad sensors, with simulated time, disk and network. A seed always replays the same way. It found two real bugs, both fixed and tested:
   - A reading could be lost when a room restarted while its last message was still queued.
   - A reading could be lost if power failed twice in a row. The restarted server confirmed what it had read back from memory before making sure it was on disk.
 
-The rooms are simulated and share the laptop with the server, so there is no real network. Timings vary between runs; another run had 99% of answers within 30 ms in normal running. Windows accepted only about 400 to 600 new connections a second here, which sets the reconnect time. Rooms are not authenticated, so use it only on a private network. [Design and failure handling](docs/ROOM_SERVICE.md)
+The rooms are simulated and share the laptop with the server, so there is no real network. Timings vary: over three runs, 99% of answers in normal running came within 30 to 203 ms, and all rooms were back after 12 to 23 s. Windows accepted only about 400 to 600 new connections a second here, which sets the reconnect time. Rooms are not authenticated, so use it only on a private network. [Design and failure handling](docs/ROOM_SERVICE.md)
 
 ### Corrected: the fan switched off in extreme heat
 

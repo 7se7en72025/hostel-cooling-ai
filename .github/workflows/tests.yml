@@ -25,6 +25,15 @@ jobs:
       - run: python -m hostel_cooling validate synthetic-check.csv
       - run: python tools/verify_submission.py
       - if: runner.os == 'Linux'
+        name: Check the C++ planner for memory errors, undefined behaviour and data races
+        run: |
+          cmake -S native -B build/asan -DSANITIZE=address,undefined
+          cmake --build build/asan --target planner_check
+          build/asan/planner_check 1000
+          cmake -S native -B build/tsan -DSANITIZE=thread
+          cmake --build build/tsan --target planner_check
+          setarch "$(uname -m)" --addr-no-randomize build/tsan/planner_check 300
+      - if: runner.os == 'Linux'
         run: |
           python -m pip install -r requirements-dev.txt
           python -m playwright install --with-deps --only-shell chromium
