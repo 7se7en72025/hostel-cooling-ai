@@ -168,17 +168,6 @@ int prepare(const Room& room, const Hour& h, int max_fan, double internal, doubl
     return n;
 }
 
-double thermal_vote(double error) {
-    const double clipped = std::max(-4.0, std::min(4.0, error));
-    double weighted = 0, total = 0;
-    for (int i = 0; i < 5; ++i) {
-        const double membership = std::max(0.0, 1 - std::fabs(clipped - (2 * i - 4)) / 2);
-        weighted += membership * (1.5 * i - 3);
-        total += membership;
-    }
-    return weighted / total;
-}
-
 // Moves indoor air 15 minutes ahead. False if it leaves the model's valid range.
 bool advance(const Prepared& a, int step, double& t, double& rh, double& saturation) {
     const double w0 = humidity_ratio(rh, saturation);
@@ -195,6 +184,10 @@ bool advance(const Prepared& a, int step, double& t, double& rh, double& saturat
 double thermal_error(const Prepared& a, double t, double rh, double target) {
     return t - (t > 25 ? a.relief : 0) + std::max(0.0, rh - 60) * 0.018 - target;
 }
+
+// Has no upper limit, unlike the reported vote. See fuzzy_vote in comfort.py.
+double thermal_cost(double error) { return 0.75 * std::fabs(error); }
+
 double violation_cost(double error, double tolerance) {
     return 0.5 * (std::fabs(error) > tolerance ? 1 : 0);
 }
@@ -300,7 +293,7 @@ Status search(const Room& room, const Hour* hours, int horizon, const Preference
                     if (!advance(a, s, t, rh, saturation)) return STATE_OUT_OF_RANGE;
                     if (!away) {
                         const double error = thermal_error(a, t, rh, target);
-                        cost += std::fabs(thermal_vote(error)) +
+                        cost += thermal_cost(error) +
                                 violation_cost(error, p.tolerance_c);
                         cost += a.noise;
                         cost += a.stuffy;
@@ -391,8 +384,7 @@ Status search_shared(const Room& room, const Hour* hours, int horizon, const Pre
                         const Person& person = present[k];
                         const double error =
                             thermal_error(a, end.indoor_c, end.rh, person.target_c);
-                        // Unlike the vote, this keeps rising in extreme heat. See roommates.py.
-                        felt[person.index] += 0.75 * std::fabs(error) +
+                        felt[person.index] += thermal_cost(error) +
                                               violation_cost(error, person.tolerance_c) +
                                               person.noise[fan] + person.stuffy[fan];
                     }
@@ -475,7 +467,7 @@ bool valid_call(int64_t count, int64_t horizon, int64_t width, int64_t threads) 
 
 }  // namespace
 
-API int64_t hostel_planner_abi() { return 2; }
+API int64_t hostel_planner_abi() { return 3; }
 
 // Plans `count` independent rooms. hours and schedules hold `horizon` entries
 // per room. Returns nonzero only when the call itself is malformed.

@@ -14,6 +14,7 @@ from hostel_cooling.llm import Offline, Ollama
 from hostel_cooling.ann import ComfortANN
 from hostel_cooling.policies import choose
 from hostel_cooling.pilot import generate_pilot, load_pilot, calibrate
+from hostel_cooling.planner import plan
 
 
 class PhysicsTests(unittest.TestCase):
@@ -67,6 +68,37 @@ class PhysicsTests(unittest.TestCase):
 
 
 class OptimizerTests(unittest.TestCase):
+    def test_discomfort_matches_the_vote_until_it_stops_at_three(self):
+        room, p, still = Room(), Preference(), Action()
+        for indoor in (18, 24, 26.5, 28, 30, 31.9, 33, 36, 40):
+            c = Conditions(indoor_c=indoor, rh=50)
+            score = fuzzy_vote(c, room, still, p)
+            error = abs(score["effective_c"] - p.target("study"))
+            self.assertAlmostEqual(score["discomfort"], 0.75 * error)
+            self.assertAlmostEqual(abs(score["tsv_proxy"]), min(3, score["discomfort"]))
+
+    def test_fan_stays_on_in_extreme_heat(self):
+        # The vote's limit once made every setting look equally bad above about 33 °C.
+        room, p = Room(), Preference(target_c=28)
+        for indoor in range(31, 41):
+            for activity in ("study", "sleep"):
+                c = Conditions(
+                    indoor_c=indoor,
+                    outdoor_c=indoor,
+                    solar_w_m2=0,
+                    hour=22,
+                    window_allowed=False,
+                    activity=activity,
+                )
+                with self.subTest(indoor=indoor, activity=activity):
+                    limit = 3 if activity == "study" else p.sleep_max_fan
+                    fans = [
+                        optimize(room, c, p)["exact_action"]["fan"],
+                        plan(room, [c] * 3, p).actions[0].fan,
+                        choose("no_physics", room, c, p, Action())[0].fan,
+                    ]
+                    self.assertGreaterEqual(min(fans), min(2, limit), fans)
+
     def test_constraints_and_exact_gap(self):
         r, c, p = (
             Room(),

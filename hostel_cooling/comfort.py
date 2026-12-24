@@ -2,6 +2,9 @@
 
 import math
 
+# Slope of the fuzzy vote between its limits, per °C from the target.
+VOTE_PER_C = 0.75
+
 
 def fuzzy_vote(c, room, action, preference):
     speed = min(1.8, room.fan_speed_ms[action.fan] + 0.12 * action.window * c.wind_ms)
@@ -15,9 +18,13 @@ def fuzzy_vote(c, room, action, preference):
     vote = sum(m * v for m, v in zip(memberships, (-3, -1.5, 0, 1.5, 3))) / sum(
         memberships
     )
+    effective_c = c.indoor_c - relief + humidity_penalty
     return {
         "tsv_proxy": vote,
-        "effective_c": c.indoor_c - relief + humidity_penalty,
+        # Planners minimize this, not the vote. The vote stops at 3, so 4 °C from the
+        # target it would hide every benefit of the fan and leave it off in a hot room.
+        "discomfort": VOTE_PER_C * abs(effective_c - preference.target(c.activity)),
+        "effective_c": effective_c,
         "comfort_score": max(0, 100 * (1 - abs(vote) / 3)),
         "violation": abs(error) > preference.tolerance_c,
         "memberships": dict(

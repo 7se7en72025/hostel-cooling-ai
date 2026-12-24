@@ -11,7 +11,7 @@ def rollout(room, c, p, action, current=Action(), horizon=4):
         c, heat = step(room, c, action)
         comfort = fuzzy_vote(c, room, action, p)
         if c.activity != "away":
-            cost += abs(comfort["tsv_proxy"]) + 0.5 * comfort["violation"]
+            cost += comfort["discomfort"] + 0.5 * comfort["violation"]
             cost += (
                 p.noise_weight
                 * (action.fan / 3) ** 2

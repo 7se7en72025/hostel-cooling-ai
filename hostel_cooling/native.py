@@ -94,7 +94,7 @@ def _load():
             raise RuntimeError("C++ planner is not built. See hostel_cooling/native.py")
         library = ctypes.CDLL(str(LIBRARY))
         library.hostel_planner_abi.restype = ctypes.c_int64
-        if library.hostel_planner_abi() != 2:
+        if library.hostel_planner_abi() != 3:
             raise RuntimeError("C++ planner is out of date. Build it again")
         library.hostel_plan_batch.restype = ctypes.c_int64
         library.hostel_plan_batch.argtypes = (

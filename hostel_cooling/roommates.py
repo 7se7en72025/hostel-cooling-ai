@@ -8,11 +8,6 @@ from .comfort import fuzzy_vote
 from .domain import Action, Conditions, Preference, Room, legal_actions, number
 from .physics import step
 
-# The fuzzy vote rises 0.75 per °C and stops at 3, which is 4 °C from the target.
-# Past that point a planner scoring the vote sees no benefit from a fan and turns
-# it off in the worst heat, so discomfort here keeps rising at the same rate.
-VOTE_PER_C = 0.75
-
 
 @dataclass(frozen=True)
 class Roommate:
@@ -54,7 +49,7 @@ def shared_rollout(room, c, people, activities, action, current=Action()):
             p = person.preference
             comfort = fuzzy_vote(replace(c, activity=activity), room, action, p)
             discomfort[i] += (
-                VOTE_PER_C * abs(comfort["effective_c"] - p.target(activity))
+                comfort["discomfort"]
                 + 0.5 * comfort["violation"]
                 + p.noise_weight
                 * (action.fan / 3) ** 2

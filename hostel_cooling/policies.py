@@ -28,7 +28,7 @@ def choose(method, room, c, p, current, ann=None, llm=None, seed=7):
             comfort = (
                 0
                 if c.activity == "away"
-                else abs(fuzzy_vote(c, room, a, p)["tsv_proxy"])
+                else fuzzy_vote(c, room, a, p)["discomfort"]
             )
             energy = p.energy_weight * room.fan_w[a.fan] / 65
             noise = (
