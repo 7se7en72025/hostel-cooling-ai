@@ -24,6 +24,29 @@ class SharedPlan:
     lower_bound: float
 
 
+def daily_routine(data):
+    """Preference and 24 hourly activities from one person's settings.
+
+    data is {"target_c": 27, "sleep": [23, 7], "away": [9, 17]}.
+    """
+    if not isinstance(data, dict) or set(data) != {"target_c", "sleep", "away"}:
+        raise ValueError("each person needs target_c, sleep and away")
+    day = ["study"] * 24
+    for name in ("sleep", "away"):
+        span = data[name]
+        if (
+            not isinstance(span, (list, tuple))
+            or len(span) != 2
+            or any(type(h) is not int or not 0 <= h <= 23 for h in span)
+        ):
+            raise ValueError(f"{name} must be a start and end hour from 0 to 23")
+        start, end = span
+        # An end before the start runs past midnight. Equal hours mean never.
+        for i in range((end - start) % 24):
+            day[(start + i) % 24] = name
+    return Preference().patched({"target_c": data["target_c"]}), tuple(day)
+
+
 def shared_actions(c, people, activities):
     """Settings allowed by everyone in the room. The strictest sleeper caps the fan."""
     present = [

@@ -75,6 +75,30 @@ This runs two simulated roommates through 20 weeks of real Pilani weather ([Open
 
 Planning for one person hurts the other. Averaging preferences works about as well as the fair planner at 3 °C apart, and worse at 5 °C. Pilani heat leaves someone uncomfortable most of the time under every plan.
 
+### Room service for thousands of rooms
+
+`hostel_cooling/fleet.py` is a server that takes live temperature readings over TCP and sends each room a 12-hour plan from the C++ planner. Each room runs `hostel_cooling/room_agent.py`, which follows the plan, checks every setting itself and carries on alone when the server is gone. Build the C++ planner first, then:
+
+```powershell
+python -m hostel_cooling.fleet
+python tools/load_fleet.py --rooms 10000
+python tools/simulate_faults.py --seeds 1000
+```
+
+The load test runs the server and 10,000 simulated rooms on one laptop, each with its own connection and a reading every 5 seconds:
+
+| Phase | Readings/s | Answered within (half / 99%) | All rooms back after |
+|---|---:|---:|---:|
+| Normal running | 2,000 | 8 / 203 ms | |
+| Every room reconnects at once | 1,740 | 8 / 326 ms | 12 s |
+| Server killed and restarted | 1,680 | 8 / 898 ms | 13 s |
+
+- **Nothing acknowledged was lost:** all 256,762 readings acknowledged in that run were still there after the kill. The restarted server took 1.6 s to start and reload its log.
+- **Limit:** with 2,000 rooms sending faster, one server handled about 8,000 readings a second. Half the answers then took up to 0.2 s.
+- **Faults:** the simulator runs the real server and rooms through power cuts, half-written files, broken connections, restarts and bad sensors, with simulated time, disk and network. A seed always replays the same way. It found a real bug: a reading could be lost when a room restarted while its last message was still queued. That is fixed and has its own test.
+
+The rooms are simulated and share the laptop with the server, so there is no real network. Timings vary between runs; another run had 99% of answers within 30 ms in normal running. Windows accepted only about 400 to 600 new connections a second here, which sets the reconnect time. Rooms are not authenticated, so use it only on a private network. [Design and failure handling](docs/ROOM_SERVICE.md)
+
 ### Corrected: the fan switched off in extreme heat
 
 Until December 2026 the optimizer and planners scored the fuzzy comfort vote, which stops at 3 once a room feels 4 °C from the target. Hotter than that, every setting looked equally bad, so they switched the fan off to save electricity. They now score discomfort that keeps rising. The displayed vote still runs from -3 to 3.
@@ -121,7 +145,7 @@ Model weights, binaries and private participant records stay in the ignored runt
 - Both course comparison sets, survey/no-physics ablations, paired weather-seed contrasts and a predeclared objective-weight sweep.
 - Complete request/response journals, reproducible data, submission report and executable verification scripts.
 
-Physical sensors and actuators are outside the chosen simulated scope. The application never pretends to control a real room.
+Physical sensors and actuators are outside the chosen simulated scope. The room service has only been run with simulated rooms. The application never pretends to control a real room.
 
 ## Use the application
 
