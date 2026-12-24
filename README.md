@@ -113,6 +113,8 @@ python tools/simulate_faults.py --seeds 1000
 
 To watch it, run `python tools/live_demo.py` and open `http://127.0.0.1:8780`. The page shows 300 simulated rooms and lets you stop the server and start it again.
 
+To accept rooms over a network, start it with `--host 0.0.0.0 --secret-file room-secret --cert cert.pem --key key.pem`. Each room then needs its own token, printed by `python -m hostel_cooling.fleet --secret-file room-secret --token A-101`.
+
 The load test runs the server and 10,000 simulated rooms on one laptop, each with its own connection and a reading every 5 seconds:
 
 | Phase | Readings/s | Answered within (half / 99%) | All rooms back after |
@@ -128,7 +130,7 @@ The load test runs the server and 10,000 simulated rooms on one laptop, each wit
   - A reading could be lost when a room restarted while its last message was still queued.
   - A reading could be lost if power failed twice in a row. The restarted server confirmed what it had read back from memory before making sure it was on disk.
 
-The rooms are simulated and share the laptop with the server, so there is no real network. Timings vary between runs: before the garbage collector change, three runs gave 30, 180 and 203 ms for 99% of answers, and all rooms were back after 12 to 23 s. Windows accepted only about 400 to 600 new connections a second here, which sets the reconnect time. Rooms are not authenticated, so use it only on a private network. [Design and failure handling](docs/ROOM_SERVICE.md)
+The rooms are simulated and share the laptop with the server, so there is no real network. Timings vary between runs: before the garbage collector change, three runs gave 30, 180 and 203 ms for 99% of answers, and all rooms were back after 12 to 23 s. Windows accepted only about 400 to 600 new connections a second here, which sets the reconnect time. By default the server listens only to its own computer. [Design and failure handling](docs/ROOM_SERVICE.md)
 
 ### Corrected: the fan switched off in extreme heat
 

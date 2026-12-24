@@ -27,6 +27,8 @@ class RoomAgent:
         reply_timeout_s=10,
         max_wait_s=60,
         rng=random,
+        token=None,
+        tls=None,
     ):
         self.room, self.host, self.port = room, host, port
         self.people = [dict(p) for p in people]
@@ -36,6 +38,8 @@ class RoomAgent:
         self.reply_timeout_s = reply_timeout_s
         self.max_wait_s = max_wait_s
         self.rng = rng
+        self.token = token
+        self.tls = tls  # an ssl.SSLContext that trusts the server's certificate
         self.readings = deque(maxlen=buffer)  # unsent, oldest first; the oldest drop out
         self.seq = 0  # of the newest reading sent
         self.sending = None  # the reading waiting for an answer
@@ -96,7 +100,9 @@ class RoomAgent:
         while True:
             try:
                 async with asyncio.timeout(self.reply_timeout_s):
-                    reader, writer = await asyncio.open_connection(self.host, self.port)
+                    reader, writer = await asyncio.open_connection(
+                        self.host, self.port, ssl=self.tls
+                    )
                 try:
                     await self._session(reader, writer)
                 finally:
@@ -149,6 +155,8 @@ class RoomAgent:
     async def _talk(self, writer, answers):
         profile = {"people": self.people}
         hello = {"type": "hello", "room": self.room, "profile": profile}
+        if self.token:
+            hello["token"] = self.token
         known = (await self._ask(writer, answers, hello, "welcome"))["seq"]
         if self.sending and known >= self.seq:
             self.sending = None  # it was stored, only the answer got lost

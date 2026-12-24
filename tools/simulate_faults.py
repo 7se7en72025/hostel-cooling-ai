@@ -24,7 +24,7 @@ import tempfile
 import time
 from collections import Counter
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
@@ -153,6 +153,9 @@ class SimWriter:
     def is_closing(self):
         return self.closed or self.connection.broken
 
+    def get_extra_info(self, name):
+        return MagicMock()  # a socket to set options on
+
     def get_write_buffer_size(self):
         return self.waiting
 
@@ -232,7 +235,7 @@ class World:
 
     # Network
 
-    async def start_server(self, serve, host, port, limit, backlog):
+    async def start_server(self, serve, host, port, limit, **_):
         self.listening = serve, limit
 
         class Socket:

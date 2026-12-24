@@ -4,6 +4,10 @@ import asyncio
 import json
 import os
 import random
+import shutil
+import ssl
+import subprocess
+import sys
 import tempfile
 import threading
 import unittest
@@ -20,6 +24,7 @@ from hostel_cooling.fleet import (
     RoomState,
     SiteWeather,
     follow_weather,
+    room_token,
 )
 from hostel_cooling.journal import Journal, JournalError
 from hostel_cooling.room_agent import RoomAgent
@@ -32,9 +37,10 @@ PEOPLE = [{"target_c": 27, "sleep": [23, 7], "away": [9, 11]}]
 
 def recovered(folder):
     journal = Journal(folder)
-    items = list(journal.recover())
-    journal.close()
-    return items, journal.recovered
+    try:
+        return list(journal.recover()), journal.recovered
+    finally:
+        journal.close()
 
 
 class JournalTests(unittest.TestCase):
@@ -199,7 +205,7 @@ class WeatherTests(unittest.IsolatedAsyncioTestCase):
                 raise asyncio.CancelledError
 
         def fetch():
-            raise OSError("no internet")
+            raise random.choice((OSError, KeyError))("no internet")
 
         with patch("hostel_cooling.fleet.asyncio.sleep", sleep), self.assertLogs(level="WARNING"):
             with self.assertRaises(asyncio.CancelledError):
@@ -450,6 +456,56 @@ class ServiceTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(new.sent[1]["result"], "stored")
         self.assertEqual(fleet.rooms["a"].indoor_c, 33)
 
+    async def test_only_rooms_with_their_own_token_get_in(self):
+        secret = b"0123456789abcdef0123456789abcdef"
+        fleet = await self.serve(secret=secret)
+        hello = {"type": "hello", "room": "a"}
+        other = room_token(secret, "b")
+        for wrong in ({}, {"token": other}, {"token": 5}, {"token": "é"}, {"token": "\ud800"}):
+            with self.subTest(wrong):
+                (answer,) = await self.raw(fleet, hello | wrong)
+                self.assertEqual(answer["type"], "error")
+        (answer,) = await self.raw(fleet, {"type": "stats"})
+        self.assertEqual(answer["type"], "error")
+        self.assertEqual(fleet.rooms, {})
+        agent = self.agent("a", fleet.port, token=room_token(secret, "a"))
+        agent.report(30, 50)
+        await self.until(lambda: agent.plan)
+
+    @unittest.skipUnless(shutil.which("openssl"), "openssl is needed to make a certificate")
+    async def test_encrypted_connection(self):
+        key, cert = self.folder / "key.pem", self.folder / "cert.pem"
+        command = "openssl req -x509 -newkey rsa:2048 -nodes -days 2 -subj /CN=localhost"
+        subprocess.run(
+            [*command.split(), "-addext", "subjectAltName=IP:127.0.0.1"]
+            + ["-keyout", str(key), "-out", str(cert)],
+            check=True,
+            capture_output=True,
+        )
+        tls = ssl.create_default_context(ssl.Purpose.CLIENT_AUTH)
+        tls.load_cert_chain(cert, key)
+        fleet = await self.serve(tls=tls)
+        trusting = ssl.create_default_context(cafile=cert)
+        good = self.agent("good", fleet.port, tls=trusting)
+        wary = self.agent("wary", fleet.port, tls=ssl.create_default_context())
+        plain = self.agent("plain", fleet.port)
+        for agent in (good, wary, plain):
+            agent.report(30, 50)
+        await self.until(lambda: good.plan and wary.last_error and plain.last_error)
+        self.assertIsInstance(wary.last_error, ssl.SSLCertVerificationError)
+        self.assertEqual(set(fleet.rooms), {"good"})
+
+    async def test_silent_strangers_are_disconnected(self):
+        fleet = await self.serve(hello_timeout_s=0.2)
+        room = self.agent("a", fleet.port)
+        await self.until(lambda: room.connected)
+        reader, writer = await asyncio.open_connection("127.0.0.1", fleet.port)
+        self.assertEqual(await asyncio.wait_for(reader.read(), 5), b"")
+        writer.close()
+        await asyncio.sleep(0.3)
+        self.assertTrue(room.connected)  # rooms may stay quiet for as long as they like
+        self.assertIsNone(room.last_error)
+
     async def test_newest_connection_wins(self):
         fleet = await self.serve()
         first = await asyncio.open_connection("127.0.0.1", fleet.port)
@@ -459,6 +515,31 @@ class ServiceTests(unittest.IsolatedAsyncioTestCase):
         with self.assertRaises((ConnectionError, asyncio.IncompleteReadError)):
             await asyncio.wait_for(first[0].readexactly(1), 5)
         first[1].close()
+
+
+class CommandTests(unittest.TestCase):
+    def run_server(self, *arguments):
+        return subprocess.run(
+            [sys.executable, "-m", "hostel_cooling.fleet", *arguments],
+            cwd=Path(__file__).resolve().parents[1],
+            capture_output=True,
+            text=True,
+            timeout=30,
+        )
+
+    def test_refuses_to_listen_to_others_without_protection(self):
+        result = self.run_server("--host", "0.0.0.0", "--port", "0")
+        self.assertEqual(result.returncode, 2)
+        self.assertIn("needs --secret-file, --cert and --key", result.stderr)
+
+    def test_prints_a_token(self):
+        with tempfile.TemporaryDirectory() as folder:
+            file = Path(folder) / "secret"
+            tokens = {
+                self.run_server("--secret-file", str(file), "--token", "a").stdout.strip()
+                for _ in range(2)
+            }
+            self.assertEqual(tokens, {room_token(file.read_bytes(), "a")})
 
 
 @unittest.skipUnless(

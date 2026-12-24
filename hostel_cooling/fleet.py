@@ -10,15 +10,21 @@ Rooms connect over TCP and exchange one JSON object per line:
 
 An acknowledged reading is on disk. A room repeats a reading until it is
 acknowledged, and repeats are harmless because each has a sequence number.
-Listen only on a private network: rooms are not authenticated.
+
+Started with --secret-file, the server only lets in rooms that send their own token
+in "hello". Tokens are only safe over TLS, so both are needed to listen beyond this
+computer.
 """
 
 import argparse
 import asyncio
 import gc
+import hmac
 import json
 import logging
+import secrets
 import socket
+import ssl
 import time
 from collections import Counter, deque
 from dataclasses import dataclass, replace
@@ -38,6 +44,11 @@ HORIZON = 12
 MAX_LINE = 4096
 FRESH_S = 15 * 60  # older readings are stored but not planned from
 DEFAULT_PROFILE = {"people": [{"target_c": 28, "sleep": [23, 7], "away": [9, 17]}]}
+
+
+def room_token(secret, room):
+    """A room's password. The server needs only the secret to check it."""
+    return hmac.new(secret, room.encode(), "sha256").hexdigest()
 
 
 class RoomProfile:
@@ -166,14 +177,20 @@ class Fleet:
         queue_size=4096,
         max_rooms=50_000,
         busy_retry_s=1,
+        hello_timeout_s=10,
         plan_every_s=0.25,
         plan_threads=None,
         rotate_bytes=16_000_000,
+        secret=None,
+        tls=None,
     ):
+        self.secret = secret
+        self.tls = tls
         self.weather = weather or SiteWeather()
         self.clock = clock
         self.max_rooms = max_rooms
         self.busy_retry_s = busy_retry_s
+        self.hello_timeout_s = hello_timeout_s
         self.plan_every_s = plan_every_s
         self.plan_threads = plan_threads
         self.rooms = {}
@@ -205,6 +222,7 @@ class Fleet:
             port,
             limit=MAX_LINE,
             backlog=max(4096, socket.SOMAXCONN),
+            ssl=self.tls,
         )
         self.port = self.server.sockets[0].getsockname()[1]
 
@@ -254,13 +272,20 @@ class Fleet:
     async def _serve(self, reader, writer):
         link = Link(writer)
         self.links.add(link)
+        # Notice a room that vanished without closing its connection.
+        writer.get_extra_info("socket").setsockopt(
+            socket.SOL_SOCKET, socket.SO_KEEPALIVE, 1
+        )
         try:
-            while line := await reader.readline():
-                self._receive(link, line, time.perf_counter())
+            async with asyncio.timeout(self.hello_timeout_s) as limit:
+                while line := await reader.readline():
+                    self._receive(link, line, time.perf_counter())
+                    if link.room:
+                        limit.reschedule(None)
         except (ValueError, RecursionError) as exc:  # malformed or oversized message
             self.count["bad_messages"] += 1
             link.send({"type": "error", "error": str(exc)[:200]})
-        except (ConnectionError, asyncio.IncompleteReadError):
+        except OSError:  # it broke, or said no hello in time
             pass
         finally:
             self.links.discard(link)
@@ -272,12 +297,21 @@ class Fleet:
     def _receive(self, link, line, received):
         message = json.loads(line)
         kind = message.get("type") if isinstance(message, dict) else None
-        if kind == "stats":
+        if kind == "stats" and (link.room or not self.secret):
             link.send(self.stats())
         elif kind == "hello":
             room = message.get("room")
             if not isinstance(room, str) or not 1 <= len(room) <= 64:
                 raise ValueError("room must be a name of 1 to 64 characters")
+            token = message.get("token")
+            if self.secret and not (
+                isinstance(token, str)
+                and hmac.compare_digest(
+                    token.encode(), room_token(self.secret, room).encode()
+                )
+            ):
+                self.count["wrong_token"] += 1
+                raise ValueError("wrong token")
             if link.room not in (None, room):
                 raise ValueError("one room per connection")
             if room not in self.rooms and len(self.rooms) >= self.max_rooms:
@@ -481,8 +515,8 @@ async def follow_weather(weather, fetch, every_s=1800):
             weather.update(await asyncio.to_thread(fetch))
             wait = 15
             await asyncio.sleep(every_s)
-        except (OSError, ValueError) as exc:
-            log.warning("weather unavailable, using the last forecast: %s", exc)
+        except Exception as exc:  # the rooms need plans whatever went wrong
+            log.warning("weather unavailable, using the last forecast: %r", exc)
             await asyncio.sleep(wait)
             wait = min(2 * wait, 900)
 
@@ -502,6 +536,20 @@ def open_meteo(weather, latitude, longitude):
     return fetch
 
 
+def read_secret(path):
+    """The secret in the file, which is created on first use."""
+    try:
+        with path.open("x", encoding="ascii") as file:
+            file.write(secrets.token_hex(32))
+        path.chmod(0o600)
+    except FileExistsError:
+        pass
+    secret = path.read_bytes().strip()
+    if len(secret) < 32:
+        raise SystemExit(f"{path} is too short to be a secret")
+    return secret
+
+
 async def main():
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("--host", default="127.0.0.1")
@@ -512,9 +560,31 @@ async def main():
     parser.add_argument("--no-weather", action="store_true", help="never go online")
     parser.add_argument("--queue", type=int, default=4096)
     parser.add_argument("--threads", type=int, help="planner threads")
+    parser.add_argument("--secret-file", type=Path, help="let in only rooms with a token")
+    parser.add_argument("--cert", type=Path, help="TLS certificate")
+    parser.add_argument("--key", type=Path, help="TLS private key")
+    parser.add_argument("--token", metavar="ROOM", help="print this room's token and stop")
     args = parser.parse_args()
+    secret = read_secret(args.secret_file) if args.secret_file else None
+    if args.token:
+        if not secret:
+            parser.error("--token needs --secret-file")
+        print(room_token(secret, args.token))
+        return
+    tls = None
+    if args.cert:
+        tls = ssl.create_default_context(ssl.Purpose.CLIENT_AUTH)
+        tls.load_cert_chain(args.cert, args.key)
+    if args.host not in ("127.0.0.1", "localhost", "::1") and not (secret and tls):
+        parser.error("listening beyond this computer needs --secret-file, --cert and --key")
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(message)s")
-    fleet = Fleet(args.data, queue_size=args.queue, plan_threads=args.threads)
+    fleet = Fleet(
+        args.data,
+        queue_size=args.queue,
+        plan_threads=args.threads,
+        secret=secret,
+        tls=tls,
+    )
     await fleet.start(args.host, args.port)
     # Python's cyclic garbage collector stops everything while it walks all objects,
     # over 0.1 s with thousands of rooms. Almost nothing here forms cycles, so skip what

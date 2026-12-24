@@ -18,6 +18,7 @@
 | Server crashes or is killed | It rebuilds its state from the snapshot and log. Acknowledged readings are there. Rooms resend the rest. |
 | Crash halfway through a write | Each batch is one line with a checksum, so it is kept in full or dropped in full. A dropped batch was never acknowledged. |
 | Two crashes in a row | Recovery syncs the log before confirming anything it read, so a second power cut cannot undo it. |
+| A stranger connects, or a room uses another room's name | Refused without the right token, when the server was started with a secret. |
 | Two servers use the same folder | The second refuses to start. The system frees the lock when a server dies. |
 | Log damaged in any other way | The server refuses to start instead of guessing. |
 | Disk full or write error | The server stops without acknowledging. After a failed write it cannot know what was saved, but a restart reads it from the log. |
@@ -28,6 +29,7 @@
 | Room restarts while its last message is still queued | The old message is ignored, so it cannot take the number of the next reading. |
 | Too many messages | The server answers "busy" at once, and the room retries after a random wait. |
 | Every room reconnects at once | The system queues connections. Rooms wait a random, growing time between tries. |
+| A connection says nothing for 10 seconds | Closed, unless it has already said which room it is. |
 | Room stops reading its messages | The server disconnects it before unsent data fills the memory. |
 | Weather service is down | The last forecast is used, then the same hour on the nearest known day. |
 | Invalid plan reaches a room | The room drops the whole plan and keeps the old one. |
@@ -53,7 +55,7 @@ The simulated disk loses unsynced data, but it does not model a disk that lies a
 
 ## Limits
 
-- Rooms are not authenticated and messages are not encrypted. Use it only on a private network.
+- By default the server listens only to its own computer. To accept rooms over a network it insists on TLS and a secret, and each room must send its own token. Anyone who steals a room's token can pose as that room until the secret changes.
 - There is one server. If its computer fails, rooms fall back to their own schedule until it returns.
 - If the disk itself is lost, so are the readings.
 - All rooms share one weather forecast.
