@@ -31,6 +31,18 @@ def _decode(line):
         return None
 
 
+def _lock(file):
+    """Take the file for this process. The system frees it when the process ends."""
+    if os.name == "nt":
+        import msvcrt
+
+        msvcrt.locking(file.fileno(), msvcrt.LK_NBLCK, 1)
+    else:
+        import fcntl
+
+        fcntl.flock(file, fcntl.LOCK_EX | fcntl.LOCK_NB)
+
+
 def _sync_folder(folder):
     if os.name != "nt":  # Windows cannot sync a folder
         handle = os.open(folder, os.O_RDONLY)
@@ -47,6 +59,7 @@ class Journal:
         self.rotate_bytes = rotate_bytes
         self.recovered = {"records": 0, "torn_bytes": 0}
         self._file = None
+        self._owner = None
 
     def _segment(self, number):
         return self.folder / f"log-{number:08}.jsonl"
@@ -56,6 +69,12 @@ class Journal:
 
     def recover(self):
         """Yield the snapshot (or None), then every later record, oldest first."""
+        self._owner = (self.folder / "lock").open("ab")
+        try:
+            _lock(self._owner)
+        except OSError as exc:
+            self._owner.close()
+            raise JournalError(f"{self.folder} is used by another server") from exc
         path = self.folder / "snapshot.json"
         snapshot, first = None, 0
         if path.exists():
@@ -141,5 +160,6 @@ class Journal:
                 self._segment(number).unlink()
 
     def close(self):
-        if self._file:
-            self._file.close()
+        for file in (self._file, self._owner):
+            if file:
+                file.close()

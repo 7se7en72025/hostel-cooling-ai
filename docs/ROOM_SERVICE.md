@@ -18,6 +18,7 @@
 | Server crashes or is killed | It rebuilds its state from the snapshot and log. Acknowledged readings are there. Rooms resend the rest. |
 | Crash halfway through a write | Each batch is one line with a checksum, so it is kept in full or dropped in full. A dropped batch was never acknowledged. |
 | Two crashes in a row | Recovery syncs the log before confirming anything it read, so a second power cut cannot undo it. |
+| Two servers use the same folder | The second refuses to start. The system frees the lock when a server dies. |
 | Log damaged in any other way | The server refuses to start instead of guessing. |
 | Disk full or write error | The server stops without acknowledging. After a failed write it cannot know what was saved, but a restart reads it from the log. |
 | Room loses its connection | It follows its last plan, then a fixed schedule. It keeps the newest 120 readings and sends them in order later. |
@@ -38,7 +39,7 @@ The room has the last word: it checks every setting against the rain, sleep and 
 - **Sequence numbers instead of exactly-once delivery.** Rooms may send a reading twice, and the server ignores the repeat. This needs one number per room.
 - **One task changes all state.** There are no locks and no races between rooms. The cost is that one processor core limits message handling.
 - **Sync to disk before acknowledging.** This adds a few milliseconds to each answer. Sharing one sync across a batch keeps the total rate high.
-- **Own log instead of a database.** The service needs one append and one full read at startup, so about 140 lines are enough. SQLite would be the better choice if the data needed searching.
+- **Own log instead of a database.** The service needs one append and one full read at startup, so about 165 lines are enough. SQLite would be the better choice if the data needed searching.
 - **JSON over TCP.** It is easy to read and debug, but larger and slower to parse than a binary format.
 
 ## How it is tested

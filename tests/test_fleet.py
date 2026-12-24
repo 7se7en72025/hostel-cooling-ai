@@ -5,6 +5,7 @@ import json
 import os
 import random
 import tempfile
+import threading
 import unittest
 from dataclasses import replace
 from pathlib import Path
@@ -109,6 +110,16 @@ class JournalTests(unittest.TestCase):
                 else:
                     self.assertEqual(items, [{"a": 2}] + [["a", 3]] * (not step))
                     self.assertEqual(len(list(Path(folder).glob("log-*"))), 1)
+
+    def test_one_server_per_folder(self):
+        first = Journal(self.folder)
+        list(first.recover())
+        first.append([["a", 1]])
+        with self.assertRaisesRegex(JournalError, "another server"):
+            recovered(self.folder)
+        first.append([["a", 2]])
+        first.close()
+        self.assertEqual(recovered(self.folder)[0], [None, ["a", 1], ["a", 2]])
 
     def test_missing_log_is_refused(self):
         journal = Journal(self.folder)
@@ -342,6 +353,27 @@ class ServiceTests(unittest.IsolatedAsyncioTestCase):
         await self.until(lambda: all(a.results.get("stored") for a in agents), 30)
         self.assertGreater(fleet.count["busy"], 0)
         self.assertEqual(fleet.count["stored"], 100)
+
+    async def test_stopping_waits_for_the_write_in_progress(self):
+        fleet = await self.serve()
+        writing, finish = threading.Event(), threading.Event()
+        append = fleet.journal.append
+
+        def slow_append(records):
+            writing.set()
+            finish.wait(5)
+            append(records)
+
+        with patch.object(fleet.journal, "append", slow_append):
+            self.agent("a", fleet.port).report(30, 50)
+            await self.until(writing.is_set)
+            stopping = asyncio.create_task(fleet.stop())
+            await asyncio.sleep(0.05)
+            self.assertFalse(stopping.done())
+            finish.set()
+            await stopping
+        records = recovered(self.folder)[0][1:]
+        self.assertEqual([r[:2] for r in records], [["a", "profile"]])
 
     async def test_failed_disk_write_is_never_acknowledged(self):
         fleet = await self.serve()

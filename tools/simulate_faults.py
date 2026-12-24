@@ -296,8 +296,9 @@ class World:
         self.count["power cuts"] += 1
         self.log("power cut " + when)
         self.listening = None
-        for task in getattr(fleet, "_tasks", ()):
-            task.cancel()
+        for task in (*getattr(fleet, "_tasks", ()), fleet._disk_work):
+            if task:
+                task.cancel()
         for connection in list(self.connections):
             connection.task.cancel()
             connection.reset()

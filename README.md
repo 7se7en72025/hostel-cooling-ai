@@ -18,7 +18,7 @@ flowchart LR
 | Part | What it does | Checked by |
 |---|---|---|
 | [C++ planner](native/planner.cpp) | Plans 12 hours for one room in under 0.2 ms, 345 to 503 times faster than the Python version | Identical results to Python on 7,200 random cases, plus memory and thread sanitizers |
-| [Room service](hostel_cooling/fleet.py) | Handles 10,000 connected rooms on one laptop | A load test that kills the server: none of 254,616 acknowledged readings was lost |
+| [Room service](hostel_cooling/fleet.py) | Handles 10,000 connected rooms on one laptop | A load test that kills the server: none of 257,511 acknowledged readings was lost |
 | [Fault simulator](tools/simulate_faults.py) | Replays random power cuts, broken connections and restarts from a seed | Found two real data-loss bugs; catches 12 of 14 planted ones |
 | [Roommate planning](hostel_cooling/roommates.py) | Balances up to four people who want different temperatures | 20 simulated weeks of real Pilani weather |
 | [Language model](hostel_cooling/local_model.py) | Turns a message into preferences with Qwen3-4B, on your own computer | 24 test phrases, 17 understood exactly, so the student confirms every change |
@@ -117,17 +117,18 @@ The load test runs the server and 10,000 simulated rooms on one laptop, each wit
 
 | Phase | Readings/s | Answered within (half / 99%) | All rooms back after |
 |---|---:|---:|---:|
-| Normal running | 2,000 | 9 / 180 ms | |
-| Every room reconnects at once | 1,520 | 9 / 1,270 ms | 23 s |
-| Server killed and restarted | 1,510 | 9 / 1,360 ms | 20 s |
+| Normal running | 2,000 | 9 / 20 ms | |
+| Every room reconnects at once | 1,540 | 10 / 705 ms | 19 s |
+| Server killed and restarted | 1,560 | 11 / 1,310 ms | 16 s |
 
-- **Nothing acknowledged was lost:** all 254,616 readings acknowledged in that run were still there after the kill. The restarted server took 1.6 s to start and reload its log.
+- **Nothing acknowledged was lost:** all 257,511 readings acknowledged in that run were still there after the kill. The restarted server took 1.8 s to start and reload its log.
+- **Slowest answers:** Python's garbage collector used to stop the server for up to 143 ms at a time. Running it far less often cut the 99% time in normal running from 180 ms to 20 ms.
 - **Limit:** with 2,000 rooms sending faster, one server handled 8,000 to 10,000 readings a second. Half the answers then took up to 0.2 s.
 - **Faults:** the simulator runs the real server and rooms through power cuts, half-written files, broken connections, restarts and bad sensors, with simulated time, disk and network. A seed always replays the same way. It found two real bugs, both fixed and tested:
   - A reading could be lost when a room restarted while its last message was still queued.
   - A reading could be lost if power failed twice in a row. The restarted server confirmed what it had read back from memory before making sure it was on disk.
 
-The rooms are simulated and share the laptop with the server, so there is no real network. Timings vary: over three runs, 99% of answers in normal running came within 30 to 203 ms, and all rooms were back after 12 to 23 s. Windows accepted only about 400 to 600 new connections a second here, which sets the reconnect time. Rooms are not authenticated, so use it only on a private network. [Design and failure handling](docs/ROOM_SERVICE.md)
+The rooms are simulated and share the laptop with the server, so there is no real network. Timings vary between runs: before the garbage collector change, three runs gave 30, 180 and 203 ms for 99% of answers, and all rooms were back after 12 to 23 s. Windows accepted only about 400 to 600 new connections a second here, which sets the reconnect time. Rooms are not authenticated, so use it only on a private network. [Design and failure handling](docs/ROOM_SERVICE.md)
 
 ### Corrected: the fan switched off in extreme heat
 

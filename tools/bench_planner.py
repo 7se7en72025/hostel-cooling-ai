@@ -70,6 +70,7 @@ def main():
     parser.add_argument("--horizon", type=int, default=12, choices=range(1, 25))
     parser.add_argument("--threads", type=int, default=os.cpu_count())
     parser.add_argument("--output", type=Path)
+    parser.add_argument("--min-speedup", type=float, default=0, help="fail below this")
     args = parser.parse_args()
     if args.rooms < 1 or not 1 <= args.threads <= 256:
         parser.error("rooms must be positive and threads between 1 and 256")
@@ -128,6 +129,8 @@ def main():
     if args.output:
         args.output.parent.mkdir(parents=True, exist_ok=True)
         args.output.write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
+    if report["single_thread_speedup"] < args.min_speedup:
+        raise SystemExit(f"the C++ planner is less than {args.min_speedup} times faster")
 
 
 if __name__ == "__main__":

@@ -15,6 +15,7 @@ Listen only on a private network: rooms are not authenticated.
 
 import argparse
 import asyncio
+import gc
 import json
 import logging
 import socket
@@ -184,6 +185,7 @@ class Fleet:
         self.queue = asyncio.Queue(queue_size)
         self.journal = Journal(folder, rotate_bytes)
         self._wake = asyncio.Event()
+        self._disk_work = None
         self._default = RoomProfile(DEFAULT_PROFILE)
 
     # Startup and shutdown
@@ -224,6 +226,8 @@ class Fleet:
         for task in self._tasks:
             task.cancel()
         await asyncio.gather(*self._tasks, return_exceptions=True)
+        if self._disk_work:
+            await asyncio.wait([self._disk_work])
         for link in list(self.links):
             link.writer.transport.abort()
         self.journal.close()
@@ -302,6 +306,11 @@ class Fleet:
 
     # Storing. One task applies every event, so rooms need no locks.
 
+    async def _on_disk(self, work, *args):
+        """Run disk work on a thread. stop() waits for it, because cancelling cannot."""
+        self._disk_work = asyncio.ensure_future(asyncio.to_thread(work, *args))
+        await asyncio.shield(self._disk_work)
+
     async def _store_forever(self):
         while True:
             batch = [await self.queue.get()]
@@ -312,10 +321,10 @@ class Fleet:
                 handle = self._hello if kind == "hello" else self._reading
                 replies.append((link, handle(link, room, value, records), received))
             if records:
-                await asyncio.to_thread(self.journal.append, records)
+                await self._on_disk(self.journal.append, records)
                 if self.journal.full:
                     state = {r: s.saved() for r, s in self.rooms.items()}
-                    await asyncio.to_thread(self.journal.compact, state)
+                    await self._on_disk(self.journal.compact, state)
                     self.count["snapshots"] += 1
             done = time.perf_counter()
             for link, reply, received in replies:
@@ -507,6 +516,12 @@ async def main():
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(message)s")
     fleet = Fleet(args.data, queue_size=args.queue, plan_threads=args.threads)
     await fleet.start(args.host, args.port)
+    # Python's cyclic garbage collector stops everything while it walks all objects,
+    # over 0.1 s with thousands of rooms. Almost nothing here forms cycles, so skip what
+    # was loaded at startup and run it far less often.
+    gc.collect()
+    gc.freeze()
+    gc.set_threshold(50_000)
     if not args.no_weather:
         fetch = open_meteo(fleet.weather, args.latitude, args.longitude)
         weather_task = asyncio.create_task(follow_weather(fleet.weather, fetch))
