@@ -48,7 +48,7 @@ The room has the last word: it checks every setting against the rain, sleep and 
 
 - `tests/test_fleet.py` cuts the log at every byte, kills a real server process while rooms are sending, fills the queue, fails a disk write and sends malformed messages.
 - `tools/simulate_faults.py` replaces time, network and disk with simulated ones and runs the real server and agents through random faults. Every choice comes from a seed, so a failure can be replayed exactly. After each fault it checks that every acknowledged reading is on disk with the right values, that no setting breaks a rule, and that every room recovers by itself.
-- To check the simulator, 14 bugs were planted in the code one at a time. It caught 12. The other two make the server accept old readings again, which this room agent never sends; `tests/test_fleet.py` covers them.
+- To check the simulator, `python tools/plant_bugs.py` plants 15 bugs one at a time. With 80 seeds each it caught 12. Two of the others make the server accept old readings again, which this room agent never sends. The third skips the disk sync during recovery and needs two badly timed power cuts, so it is very rare. `tests/test_fleet.py` covers all three.
 - `tools/load_fleet.py` measures speed with up to 10,000 connections and a killed server.
 
 The simulated disk loses unsynced data, but it does not model a disk that lies about syncing or a file that disappears after a rename.
