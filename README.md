@@ -31,6 +31,29 @@ Both controllers start in the same room and apply one action per hour. The exact
 
 Compare lower realized cost (including switching), fan Wh and higher modeled comfort (0–100, occupied quarter-hours only). Each evaluation scores one hourly action from one candidate state. Each forecast's lower bound and cost bracket its optimal predicted cost. This separate simulation provides no measured savings or student feedback.
 
+### C++ planner
+
+`native/planner.cpp` is a C++17 version of `hostel_cooling/planner.py` for planning many rooms at once. It is optional: the web app uses the Python planner. Build it with CMake and a C++ compiler, then test and time it:
+
+```powershell
+cmake -S native -B build/native
+cmake --build build/native --config Release
+python -m unittest tests.test_native
+python tools/bench_planner.py --rooms 10000
+```
+
+| 12-hour plan, beam width 8 | Python | C++ |
+|---|---:|---:|
+| One plan, one thread | 62 ms | 0.17 ms |
+| Plans per second, 16 threads | not measured | about 80,000 |
+| 10,000 rooms, replanned hourly for 24 hours | not measured | about 4 s |
+
+Measured on an AMD Ryzen 7 7435HS laptop (8 cores, 16 threads). Timings vary between runs; the one-thread speedup was 345 and 363 times in two runs. The rooms are synthetic and share the planner's own model and a perfect forecast, so this measures speed, not savings or comfort.
+
+- **Same answers:** 7,200 random cases were compared with the Python planner. All 6,960 solved cases gave the same schedule and cost to the last bit, and both rejected the other 240.
+- **Why it is faster:** besides being compiled, it computes everything that does not depend on indoor temperature once per hour and action, then reuses it for every beam entry.
+- **Bad data:** each room is checked separately. NaN or out-of-range readings give that room an error status and leave the others unchanged.
+
 ### Full local-model mode
 
 After setup, double-click **open-project.bat**. It starts or reuses the application in local-model mode and opens your browser automatically. The local server runs in the background. If the offline demo is still running, use `.\open-project.bat -Port 8767` or stop the demo to reuse the default port.

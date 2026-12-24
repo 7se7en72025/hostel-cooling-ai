@@ -9,3 +9,4 @@ dist/
 build/
 outputs/llm_trial/
 data/measured*/
+hostel_cooling/_planner.*
