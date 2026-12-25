@@ -19,7 +19,8 @@ flowchart LR
 |---|---|---|
 | [C++ planner](native/planner.cpp) | Plans 12 hours for one room in under 0.2 ms, 345 to 503 times faster than the Python version | Identical results to Python on 7,200 random cases, plus memory and thread sanitizers |
 | [Room service](hostel_cooling/fleet.py) | Handles 10,000 connected rooms on one laptop | A load test that kills the server: none of 257,511 acknowledged readings was lost |
-| [Fault simulator](tools/simulate_faults.py) | Replays random power cuts, broken connections and restarts from a seed | Found two real data-loss bugs; [catches 12 of 15 planted ones](tools/plant_bugs.py) |
+| [Standby server](hostel_cooling/standby.py) | Keeps a live copy on a second computer and takes over by itself | The same load test: 12 s to take over, and no acknowledged reading lost in any room that came back |
+| [Fault simulator](tools/simulate_faults.py) | Replays random power cuts, broken links and destroyed computers from a seed | Found three real bugs; [catches 16 of 21 planted ones](tools/plant_bugs.py) |
 | [Roommate planning](hostel_cooling/roommates.py) | Balances up to four people who want different temperatures | 20 simulated weeks of real Pilani weather |
 | [Language model](hostel_cooling/local_model.py) | Turns a message into preferences with Qwen3-4B, on your own computer | 24 test phrases, 17 understood exactly, so the student confirms every change |
 
@@ -109,6 +110,7 @@ Planning for one person hurts the other. Averaging preferences works about as we
 python -m hostel_cooling.fleet
 python tools/load_fleet.py --rooms 10000
 python tools/simulate_faults.py --seeds 1000
+python tools/load_fleet.py --rooms 10000 --every 5 --standby
 ```
 
 To watch it, run `python tools/live_demo.py` and open `http://127.0.0.1:8780`. The page shows 300 simulated rooms and lets you stop the server and start it again.
@@ -124,13 +126,15 @@ The load test runs the server and 10,000 simulated rooms on one laptop, each wit
 | Server killed and restarted | 1,560 | 11 / 1,310 ms | 16 s |
 
 - **Nothing acknowledged was lost:** all 257,511 readings acknowledged in that run were still there after the kill. The restarted server took 1.8 s to start and reload its log.
-- **Slowest answers:** Python's garbage collector used to stop the server for up to 143 ms at a time. It now runs far less often. In normal running, 99% of answers came within 30, 180 and 203 ms in three runs before the change, and 20 and 42 ms in two runs after it.
+- **Slowest answers:** Python's garbage collector used to stop the server for up to 143 ms at a time. It now runs far less often. In normal running, 99% of answers came within 30, 180 and 203 ms in three runs before the change, and 20, 42 and 21 ms in three runs after it.
+- **With a standby:** add `--standby` to run two servers. In one run, 99% of answers in normal running came within 23 ms, against 21 ms with one server just after it. When the main server was killed, the standby was in charge after 12 s. Half the rooms were back after 21 s, and 9,758 of 10,000 when the test ended after 71 s. The rest were still retrying. No room that came back had lost an acknowledged reading.
 - **Limit:** with 2,000 rooms sending faster, one server handled 8,000 to 10,000 readings a second. Half the answers then took up to 0.2 s.
-- **Faults:** the simulator runs the real server and rooms through power cuts, half-written files, broken connections, restarts and bad sensors, with simulated time, disk and network. A seed always replays the same way. It found two real bugs, both fixed and tested:
+- **Faults:** the simulator runs the real server and rooms through power cuts, half-written files, broken connections, restarts and bad sensors, with simulated time, disk and network. A seed always replays the same way. It also destroys whole computers when there are two. It found three real bugs, all fixed and tested:
   - A reading could be lost when a room restarted while its last message was still queued.
   - A reading could be lost if power failed twice in a row. The restarted server confirmed what it had read back from memory before making sure it was on disk.
+  - If power failed while the standby was taking over, both servers could stop, each expecting the other to be in charge.
 
-The rooms are simulated and share the laptop with the server, so there is no real network. The table shows the better of the two runs after the garbage collector change. In the other, all rooms were back after 31 s and 27 s, and none of its 242,224 acknowledged readings was lost. Windows accepted only about 400 to 600 new connections a second here, which sets the reconnect time. By default the server listens only to its own computer. [Design and failure handling](docs/ROOM_SERVICE.md)
+The rooms are simulated and share the laptop with the server, so there is no real network. The table shows the best of three runs after the garbage collector change. In the other two, all rooms were back after 31 s and 42 s when all reconnected, and after 27 s and 26 s when the server was killed. Neither lost an acknowledged reading. Windows accepted only about 400 to 600 new connections a second here, which sets the reconnect time. By default the server listens only to its own computer. [Design and failure handling](docs/ROOM_SERVICE.md)
 
 ### Corrected: the fan switched off in extreme heat
 

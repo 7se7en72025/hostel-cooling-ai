@@ -22,6 +22,11 @@
 | Two servers use the same folder | The second refuses to start. The system frees the lock when a server dies. |
 | Log damaged in any other way | The server refuses to start instead of guessing. |
 | Disk full or write error | The server stops without acknowledging. After a failed write it cannot know what was saved, but a restart reads it from the log. |
+| Main server or its computer is lost, with a standby | After 10 s of silence the standby takes over by itself. It has every acknowledged reading. Rooms try both servers and find it. |
+| The two servers cannot reach each other | The main server stops acknowledging and the standby takes over. They can never both acknowledge readings. |
+| The old main server comes back | The new one tells it that it was replaced, and it stops. Rooms also refuse a server from an earlier term. |
+| Power fails during a takeover | The standby recorded the takeover on disk first, so it finishes it after a restart. |
+| Standby is lost | The main server stops acknowledging until a standby is back, or until it is started without one. |
 | Room loses its connection | It follows its last plan, then a fixed schedule. It keeps the newest 120 readings and sends them in order later. |
 | Same reading arrives twice, or late | The sequence number shows it is old. It is acknowledged and ignored. |
 | Sensor gives an impossible value | Rejected. The last good reading stays. |
@@ -36,6 +41,25 @@
 
 The room has the last word: it checks every setting against the rain, sleep and away rules before using it.
 
+## Two computers
+
+The main server can keep a live copy on a second computer. It sends each batch there while writing its own log, and acknowledges a reading only when both have it on disk.
+
+```
+python -m hostel_cooling.fleet --data copy --port 8771 --follow
+python -m hostel_cooling.fleet --data main --port 8770 --standby 127.0.0.1:8771
+```
+
+Across a network both also need the options for TLS and the secret, and the main server needs `--standby-cert`.
+
+**Why two are enough.** Systems like this normally need three computers, so that a majority can agree on who is in charge. Here the main server can do nothing without the standby, so a standby that hears nothing may take over without asking anyone. The price is availability: while either computer is down, no reading is acknowledged until the standby takes over or someone acts. Rooms keep working from their last plan and send their readings later.
+
+**What the operator does:**
+
+- **After a takeover**, start the old computer with `--follow`. Then restart the new main server with `--standby` in place of `--follow`, so there are two copies again.
+- **To run the main server alone**, for example because the standby is broken, first make sure the standby is off. Then start the main server without `--standby`.
+- **If the main computer is gone and the standby was restarted since**, it does not take over by itself, because the main server may have been running without it. Start it with `--take-over`.
+
 ## Choices and their costs
 
 - **Sequence numbers instead of exactly-once delivery.** Rooms may send a reading twice, and the server ignores the repeat. This needs one number per room.
@@ -47,8 +71,8 @@ The room has the last word: it checks every setting against the rain, sleep and 
 ## How it is tested
 
 - `tests/test_fleet.py` cuts the log at every byte, kills a real server process while rooms are sending, fills the queue, fails a disk write and sends malformed messages.
-- `tools/simulate_faults.py` replaces time, network and disk with simulated ones and runs the real server and agents through random faults. Every choice comes from a seed, so a failure can be replayed exactly. After each fault it checks that every acknowledged reading is on disk with the right values, that no setting breaks a rule, and that every room recovers by itself.
-- To check the simulator, `python tools/plant_bugs.py` plants 15 bugs one at a time. With 80 seeds each it caught 12. Two of the others make the server accept old readings again, which this room agent never sends. The third skips the disk sync during recovery and needs two badly timed power cuts, so it is very rare. `tests/test_fleet.py` covers all three.
+- `tools/simulate_faults.py` replaces time, network and disk with simulated ones and runs the real server and agents through random faults. Every choice comes from a seed, so a failure can be replayed exactly. After each fault it checks that every acknowledged reading is on disk with the right values, that no setting breaks a rule, and that every room recovers by itself. Half of the seeds use two computers, cut the link between them and destroy whole computers with their disks.
+- To check the simulator, `python tools/plant_bugs.py` plants 21 bugs one at a time. With 60 seeds each it caught 16. Two of the others make the server accept old readings again, which this room agent never sends. One skips the disk sync during recovery and needs two badly timed power cuts. The last two are in rare paths of the takeover. Unit tests in `tests/test_fleet.py` and `tests/test_standby.py` cover all five.
 - `tools/load_fleet.py` measures speed with up to 10,000 connections and a killed server.
 
 The simulated disk loses unsynced data, but it does not model a disk that lies about syncing or a file that disappears after a rename.
@@ -56,6 +80,6 @@ The simulated disk loses unsynced data, but it does not model a disk that lies a
 ## Limits
 
 - By default the server listens only to its own computer. To accept rooms over a network it insists on TLS and a secret, and each room must send its own token. Anyone who steals a room's token can pose as that room until the secret changes.
-- There is one server. If its computer fails, rooms fall back to their own schedule until it returns.
-- If the disk itself is lost, so are the readings.
+- With one server, a failed computer means rooms use their own schedule until it returns, and a lost disk means lost readings. A standby solves both, but not the loss of two computers at once.
+- After a takeover, someone has to give the new main server a standby. Until then there is one copy.
 - All rooms share one weather forecast.

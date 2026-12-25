@@ -21,6 +21,7 @@ jobs:
       - run: python tools/bench_planner.py --rooms 500 --min-speedup 100
       - run: python tools/simulate_faults.py --first 1000 --seeds 300
       - run: python tools/load_fleet.py --rooms 300 --every 1 --steady 3 --clients 2
+      - run: python tools/load_fleet.py --rooms 300 --every 1 --steady 3 --clients 2 --standby
       - run: python -m hostel_cooling sample-data --days 1 --output synthetic-check.csv
       - run: python -m hostel_cooling validate synthetic-check.csv
       - run: python tools/verify_submission.py

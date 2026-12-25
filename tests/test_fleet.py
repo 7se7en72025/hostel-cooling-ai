@@ -344,7 +344,7 @@ class ServiceTests(unittest.IsolatedAsyncioTestCase):
             agent.report(30 + minute / 20, 50)
             self.assertIsNotNone(agent.action()[0])
         fleet = await self.serve()
-        agent.port = fleet.port
+        agent.servers = [("127.0.0.1", fleet.port)]
         await self.until(lambda: not agent.readings and not agent.sending)
         # The buffer keeps the newest 30, plus the one already being sent.
         self.assertEqual(fleet.rooms["a"].indoor_c, 30 + 59 / 20)
@@ -379,7 +379,7 @@ class ServiceTests(unittest.IsolatedAsyncioTestCase):
             finish.set()
             await stopping
         records = recovered(self.folder)[0][1:]
-        self.assertEqual([r[:2] for r in records], [["a", "profile"]])
+        self.assertEqual([r[:2] for r in records], [["", "term"], ["a", "profile"]])
 
     async def test_failed_disk_write_is_never_acknowledged(self):
         fleet = await self.serve()
@@ -452,7 +452,7 @@ class ServiceTests(unittest.IsolatedAsyncioTestCase):
         receive(new, **reading, indoor_c=33)
         await self.until(lambda: len(new.sent) >= 2)
         self.assertEqual([m["type"] for m in old.sent], ["welcome"])
-        self.assertEqual(new.sent[0], {"type": "welcome", "seq": 0})
+        self.assertEqual(new.sent[0], {"type": "welcome", "seq": 0, "term": 1})
         self.assertEqual(new.sent[1]["result"], "stored")
         self.assertEqual(fleet.rooms["a"].indoor_c, 33)
 

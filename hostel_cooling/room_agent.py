@@ -29,8 +29,12 @@ class RoomAgent:
         rng=random,
         token=None,
         tls=None,
+        standby=None,
     ):
-        self.room, self.host, self.port = room, host, port
+        self.room = room
+        self.servers = [(host, port), *([standby] if standby else [])]
+        self.server = 0  # which one to use now
+        self.term = 0  # the newest term seen; an older server has been replaced
         self.people = [dict(p) for p in people]
         self.routines = [daily_routine(p) for p in self.people]
         self.utc_offset_s = utc_offset_s
@@ -95,13 +99,13 @@ class RoomAgent:
         self._new.set()
 
     async def run(self):
-        """Stay connected until cancelled, waiting longer after each failure."""
+        """Stay connected until cancelled, waiting longer after each round of failures."""
         wait = 0.5
         while True:
             try:
                 async with asyncio.timeout(self.reply_timeout_s):
                     reader, writer = await asyncio.open_connection(
-                        self.host, self.port, ssl=self.tls
+                        *self.servers[self.server], ssl=self.tls
                     )
                 try:
                     await self._session(reader, writer)
@@ -112,6 +116,11 @@ class RoomAgent:
             if self.connected:
                 self.connected = False
                 wait = 0.5
+            else:
+                self.server = (self.server + 1) % len(self.servers)
+                if self.server:  # try the other one before waiting longer
+                    await asyncio.sleep(self.rng.uniform(0, 0.5))
+                    continue
             # Random waits keep thousands of rooms from returning at the same moment.
             await asyncio.sleep(self.rng.uniform(0, wait))
             wait = min(2 * wait, self.max_wait_s)
@@ -157,7 +166,10 @@ class RoomAgent:
         hello = {"type": "hello", "room": self.room, "profile": profile}
         if self.token:
             hello["token"] = self.token
-        known = (await self._ask(writer, answers, hello, "welcome"))["seq"]
+        welcome = await self._ask(writer, answers, hello, "welcome")
+        if welcome["term"] < self.term:
+            raise ValueError("this server has been replaced")
+        self.term, known = welcome["term"], welcome["seq"]
         if self.sending and known >= self.seq:
             self.sending = None  # it was stored, only the answer got lost
         self.seq = max(self.seq, known)  # a restarted agent has lost count

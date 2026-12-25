@@ -18,6 +18,7 @@ ROOT = Path(__file__).resolve().parents[1]
 FLEET = "hostel_cooling/fleet.py"
 JOURNAL = "hostel_cooling/journal.py"
 AGENT = "hostel_cooling/room_agent.py"
+STANDBY = "hostel_cooling/standby.py"
 
 # Name: file, the correct code, the bug that replaces it.
 BUGS = {
@@ -28,11 +29,11 @@ BUGS = {
     ),
     "answer before writing": (
         FLEET,
-        "            if records:\n                await self._on_disk(self.journal.append",
+        "            try:\n                if records:\n                    await self._on_disk(self.journal.append",
         "            for link, reply, _ in replies:\n"
         "                link.send(reply)\n"
         "            replies = []\n"
-        "            if records:\n                await self._on_disk(self.journal.append",
+        "            try:\n                if records:\n                    await self._on_disk(self.journal.append",
     ),
     "no sync during recovery": (
         JOURNAL,
@@ -81,6 +82,37 @@ BUGS = {
         AGENT,
         '            await asyncio.sleep(self.rng.uniform(0, 2 * answer["retry_s"]))',
         '            return {"type": expected, "seq": 0, "result": "stored"}',
+    ),
+    "answer before the standby has it": (
+        FLEET,
+        "                if copying:\n                    await copying\n",
+        "",
+    ),
+    "standby confirms before writing": (
+        STANDBY,
+        "            async with self._busy:\n                if self._source is not writer:",
+        '            self._answer(writer, {"stored": True})\n'
+        "            async with self._busy:\n                if self._source is not writer:",
+    ),
+    "restarted standby takes over at once": (
+        STANDBY,
+        "self.complete = False",
+        "self.complete = True",
+    ),
+    "standby still obeys the old main server": (
+        STANDBY,
+        'hello["term"] < term',
+        'hello["term"] < 0',
+    ),
+    "welcome without asking the standby": (
+        FLEET,
+        "copying = self.copier and asyncio",
+        "copying = self.copier and records and asyncio",
+    ),
+    "interrupted takeover not finished": (
+        STANDBY,
+        'if self.state.get("", [0, "", False])[2]:',
+        "if False:",
     ),
 }
 

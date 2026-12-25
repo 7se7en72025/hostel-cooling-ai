@@ -1,10 +1,12 @@
 """Load test for the room service: many simulated rooms, each on its own connection.
 
     python tools/load_fleet.py --rooms 10000 --every 5
+    python tools/load_fleet.py --rooms 10000 --every 5 --standby
 
 Runs a real server process and several client processes on this computer, then
 reports how long rooms waited for an answer. Rooms repeat and reorder some readings,
-all reconnect at once, and the server is killed and restarted halfway through.
+all reconnect at once, and the server is killed and restarted halfway through. With
+--standby a second server keeps a copy, and takes over when the first one is killed.
 Everything shares one computer, so there is no network delay and the clients compete
 with the server for the processor. Room temperatures are made up.
 """
@@ -30,8 +32,9 @@ ROOT = Path(__file__).resolve().parents[1]
 class Client:
     """A lighter RoomAgent that also misbehaves and measures waiting time."""
 
-    def __init__(self, name, port, every, rng):
-        self.name, self.port, self.every, self.rng = name, port, every, rng
+    def __init__(self, name, ports, every, rng):
+        self.name, self.ports, self.every, self.rng = name, ports, every, rng
+        self.server = 0
         self.people = [
             {
                 "target_c": rng.choice((26, 27, 28, 29)),
@@ -47,17 +50,21 @@ class Client:
         await asyncio.sleep(self.rng.uniform(0, phase["spread"]))
         delay = 0.5
         while time.time() < phase["until"]:
-            connects = count["connects"]
+            self.joined = False
             try:
                 await self.session(phase, waits, back, count)
                 return
             except (OSError, EOFError) as exc:
                 count["failed: " + type(exc).__name__] += 1
-                if count["connects"] > connects:
+                if self.joined:
                     delay = 0.5
-                pause = self.rng.uniform(0, delay)
+                else:
+                    self.server = (self.server + 1) % len(self.ports)
+                between = 0 < self.server and not self.joined
+                pause = self.rng.uniform(0, 0.5 if between else delay)
                 await asyncio.sleep(min(pause, max(0, phase["until"] - time.time())))
-                delay = min(60, 2 * delay)
+                if not between:
+                    delay = min(60, 2 * delay)
 
     async def ask(self, reader, writer, message, count):
         data = json.dumps(message).encode() + b"\n"
@@ -72,6 +79,8 @@ class Client:
                 if answer["type"] != "plan":
                     break
                 count["plans"] += 1
+            if answer["type"] == "error":
+                raise EOFError(answer["error"])  # a standby that is not needed yet
             if answer["type"] != "busy":
                 return answer
             count["busy"] += 1
@@ -82,7 +91,7 @@ class Client:
         # last one do not use up the few thousand ports an address has.
         async with asyncio.timeout(10):
             reader, writer = await asyncio.open_connection(
-                "127.0.0.1", self.port, local_addr=(phase["source"], 0)
+                "127.0.0.1", self.ports[self.server], local_addr=(phase["source"], 0)
             )
         # Close by reset, like a room that lost power. It also frees the port at once.
         linger = struct.pack("hh" if os.name == "nt" else "ii", 1, 0)
@@ -97,6 +106,7 @@ class Client:
                 count["LOST"] += 1
             self.seq = max(self.seq, known)
             count["connects"] += 1
+            self.joined = True
             back.append(time.time())
             next_at = time.time() + self.rng.uniform(0, self.every)
             while next_at < phase["until"]:
@@ -125,10 +135,10 @@ class Client:
             writer.close()
 
 
-def client_process(number, rooms, port, every, phases, results):
+def client_process(number, rooms, ports, every, phases, results):
     async def main():
         rng = random.Random(number)
-        clients = [Client(f"p{number}-{i}", port, every, rng) for i in range(rooms)]
+        clients = [Client(f"p{number}-{i}", ports, every, rng) for i in range(rooms)]
         for phase in phases:
             waits, back, count = [], [], Counter()
             await asyncio.sleep(max(0, phase["at"] - time.time()))
@@ -193,13 +203,20 @@ def main():
     parser.add_argument("--clients", type=int, default=5, help="client processes")
     parser.add_argument("--threads", type=int, default=4, help="planner threads")
     parser.add_argument("--queue", type=int, default=4096)
+    parser.add_argument("--standby", action="store_true", help="use two servers")
     parser.add_argument("--output", type=Path)
     args = parser.parse_args()
     # Windows accepts only about 400 new connections a second.
     settle = 8 + args.rooms / 300
     with tempfile.TemporaryDirectory() as folder:
         options = ["--queue", str(args.queue), "--threads", str(args.threads)]
-        server, port = start_server(folder, 0, *options)
+        standby, ports = None, []
+        if args.standby:
+            standby, copy_port = start_server(Path(folder, "copy"), 0, *options, "--follow")
+            options += ["--standby", f"127.0.0.1:{copy_port}"]
+            ports = [copy_port]
+        server, port = start_server(Path(folder, "main"), 0, *options)
+        ports = [port, *ports]
         try:
             begin = time.time() + 3
             full = begin + settle  # everyone is connected
@@ -215,7 +232,7 @@ def main():
                 {
                     "at": again,
                     "spread": 0,
-                    "until": kill + 5 + settle,
+                    "until": kill + 5 + settle + 25 * args.standby,
                     "source": "127.0.0.3",
                 },
             ]
@@ -223,7 +240,7 @@ def main():
             clients = [
                 multiprocessing.Process(
                     target=client_process,
-                    args=(i, rooms, port, args.every, phases, results),
+                    args=(i, rooms, ports, args.every, phases, results),
                     daemon=True,
                 )
                 for i in range(args.clients)
@@ -237,7 +254,13 @@ def main():
             stats["before kill"] = asyncio.run(ask_stats(port))
             kill_server(server)
             killed = time.time()
-            server, _ = start_server(folder, port, *options)
+            if standby:
+                for line in standby.stderr:
+                    if "room service on" in line:
+                        break
+                port = copy_port
+            else:
+                server, _ = start_server(Path(folder, "main"), port, *options)
             restarted = time.time()
             time.sleep(max(0, phases[1]["until"] - 1 - time.time()))
             stats["after restart"] = asyncio.run(ask_stats(port))
@@ -249,19 +272,22 @@ def main():
                 count.update(some_count)
         finally:
             kill_server(server)
+            if standby:
+                kill_server(standby)
     report = {
         "rooms": args.rooms,
         "seconds_between_readings": args.every,
         "acknowledged_readings": count["stored"],
         "lost_acknowledged_readings": count["LOST"],
-        "restart_s": round(restarted - killed, 2),
+        "servers": 2 if args.standby else 1,
+        "restart_or_takeover_s": round(restarted - killed, 2),
         "count": dict(count),
         "server": stats,
     }
     for name, start, end in (
         ("steady", full, again - 1),
         ("everyone reconnects at once", again, killed),
-        ("server killed and restarted", restarted, phases[1]["until"]),
+        ("server killed", killed, phases[1]["until"]),
     ):
         chosen = [ms for t, ms in waits if start <= t < end]
         returned = [t - start for t in back if start <= t < end]

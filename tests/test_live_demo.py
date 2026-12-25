@@ -25,7 +25,8 @@ class LiveDemoTests(unittest.IsolatedAsyncioTestCase):
         await self.demo.start_server()
         self.demo.port = self.demo.fleet.port
         for room in self.demo.rooms:
-            room.agent.port, room.agent.max_wait_s = self.demo.port, 0.3
+            room.agent.servers = [("127.0.0.1", self.demo.port)]
+            room.agent.max_wait_s = 0.3
         await self.demo.open_page(0)
         self.running = asyncio.create_task(self.demo.run())
 

@@ -7,18 +7,23 @@ Time, the network and the disk are simulated, and every random choice comes from
 seed. An hour passes in a fraction of a second, and a failing seed fails the same way
 every time. The service, the log and the agents are the real code.
 
-Faults: the server loses power at any disk operation, unsynced data is cut anywhere,
+Faults: a server loses power at any disk operation, unsynced data is cut anywhere,
 connections break or go silent, messages are slow, rooms restart and forget
-everything, and sensors give nonsense.
+everything, and sensors give nonsense. Half of the seeds use two computers, a main
+server and a standby. There, the link between them also fails, and whole computers are
+lost with everything on them.
 """
 
 import argparse
 import asyncio
+import contextvars
 import hashlib
+import logging
 import multiprocessing
 import os
 import random
 import selectors
+import shutil
 import sys
 import tempfile
 import time
@@ -33,8 +38,10 @@ from hostel_cooling.fleet import Fleet, SiteWeather
 from hostel_cooling.journal import JournalError
 from hostel_cooling.room_agent import RoomAgent
 from hostel_cooling.roommates import Roommate, shared_actions
+from hostel_cooling.standby import Copier, Replaced, Standby
 
 START = 1_782_097_200  # any fixed time will do
+HERE = contextvars.ContextVar("HERE", default=None)  # the computer this code runs on
 
 
 class PowerCut(BaseException):
@@ -60,6 +67,17 @@ class SimLoop(asyncio.SelectorEventLoop):
         selector = SimSelector()
         selector.loop = self
         super().__init__(selector)
+        self.set_task_factory(self.start_task)
+
+    @staticmethod
+    def start_task(loop, coro, context=None):
+        """Remember which computer a task runs on, to stop it when power fails."""
+        task = asyncio.Task(coro, loop=loop, context=context)
+        here = HERE.get() if context is None else context.get(HERE)
+        if here:
+            here.tasks[task] = True
+            task.add_done_callback(lambda task: here.tasks.pop(task, None))
+        return task
 
     def time(self):
         return self.now
@@ -67,15 +85,16 @@ class SimLoop(asyncio.SelectorEventLoop):
     def run_in_executor(self, executor, func, *args):
         """Run "threads" one at a time, after a delay that stands for a slow disk."""
         future = self.create_future()
-        server = self.world.fleet
+        computer = HERE.get()
+        start = computer.starts
 
         def work():
-            if future.cancelled() or server is not self.world.fleet:
+            if future.cancelled() or computer.starts != start:
                 return
             try:
                 result = func(*args)
             except PowerCut:
-                self.world.power_cut("during a disk write")
+                self.world.power_cut(computer, "during a disk write")
             except Exception as exc:
                 future.set_exception(exc)
             else:
@@ -90,15 +109,15 @@ class SimLoop(asyncio.SelectorEventLoop):
 class Connection:
     """Two one-way streams that keep order but not speed."""
 
-    def __init__(self, world, limit):
+    def __init__(self, world, limit, ends):
         self.world = world
+        self.ends = ends  # the computers at the two ends, None for a room
         self.broken = False
         self.silent = False  # data disappears and nobody is told
         client = asyncio.StreamReader()
         server = asyncio.StreamReader(limit=limit)
         self.client = client, SimWriter(self, server)
         self.server = server, SimWriter(self, client)
-        self.task = None
 
     def reset(self):
         if not self.broken:
@@ -125,6 +144,10 @@ class SimWriter:
         # Later data must arrive later: timers set for the same moment run in any order.
         self.last = max(self.last + 1e-6, loop.time() + rng.expovariate(50) + slow)
         loop.call_at(self.last, action)
+
+    async def drain(self):
+        if self.connection.broken:
+            raise ConnectionResetError("simulated")
 
     def write(self, data):
         connection = self.connection
@@ -160,6 +183,26 @@ class SimWriter:
         return self.waiting
 
 
+class Computer:
+    """Runs one server. "job" is the command that starts it, chosen by its owner."""
+
+    def __init__(self, folder, port, job):
+        self.folder, self.port = folder, port
+        self.job = job  # "main" with a standby, "alone", or "follow"
+        self.starts = 0
+        self.server = None  # the running Fleet or Standby
+        self.listening = None
+        self.tasks = {}
+        self.stopped = asyncio.Event()
+        self.kept = {}  # (room, seq): reading, as last seen on disk
+        self.tried = {}  # (room, seq): every reading it began to write
+        self.newest = {}  # room: seq of its last reading on disk
+
+    @property
+    def fleet(self):
+        return self.server if isinstance(self.server, Fleet) else None
+
+
 class World:
     def __init__(self, seed, folder, trace=False):
         self.seed, self.folder, self.show = seed, Path(folder), trace
@@ -168,20 +211,21 @@ class World:
         self.count = Counter()
         self.failures = []
         self.connections = {}  # used as an ordered set
-        self.fleet = None  # the running server
-        self.listening = None
         self.synced = {}  # file number: bytes known to be on disk
-        self.durable = {}  # (room, seq): reading, as last seen on disk
-        self.newest = {}  # room: seq of its last reading on disk
+        self.apart_until = 0  # until then the two computers cannot reach each other
+        self.copied = False  # the other computer has every confirmed reading
+        self.confirmed = {}  # (room, seq): reading that a room was told is stored
         self.faults = True
         # Each seed gets its own mix of troubles.
         self.cut_rate = rng.choice((0, 0.002, 0.02, 0.1))
         self.drop_rate = rng.choice((0, 0.05, 0.3))
         self.options = {
-            "rotate_bytes": rng.choice((300, 2000, 16_000_000)),
             "queue_size": rng.choice((1, 3, 4096)),
             "plan_threads": 1,
         }
+        self.rotate_bytes = rng.choice((300, 2000, 16_000_000))
+        self.lose_rate = rng.choice((0, 0.02, 0.1))
+        self.pair = rng.random() < 0.5
 
     def log(self, text):
         line = f"{self.loop.now:10.3f} {text}"
@@ -224,8 +268,8 @@ class World:
     def sync_folder(self, folder):
         self.disk_step(lambda: None)
 
-    def lose_unsynced(self):
-        for path in sorted(self.folder.iterdir()):
+    def lose_unsynced(self, computer):
+        for path in sorted(computer.folder.iterdir()):
             info = path.stat()
             safe = self.synced.get(info.st_ino, 0)
             if info.st_size > safe:
@@ -236,89 +280,209 @@ class World:
     # Network
 
     async def start_server(self, serve, host, port, limit, **_):
-        self.listening = serve, limit
+        computer = HERE.get()
+        computer.listening = serve, limit, contextvars.copy_context()
 
         class Socket:
-            getsockname = staticmethod(lambda: (host, 1))
+            getsockname = staticmethod(lambda: (host, computer.port))
 
         class Server:
             sockets = [Socket]
-            close = staticmethod(lambda: setattr(self, "listening", None))
+            close = staticmethod(lambda: setattr(computer, "listening", None))
 
         return Server
 
     async def open_connection(self, host, port, **_):
+        here, there = HERE.get(), self.computers[port]
         await asyncio.sleep(self.rng.expovariate(50))
-        if self.faults and self.rng.random() < 0.03:
+        lost = self.faults and self.rng.random() < 0.03
+        if lost or here and self.loop.now < self.apart_until:
             await asyncio.sleep(1e6)  # the request got lost
-        if not self.listening:
+        if not there.listening:
             raise ConnectionRefusedError("simulated")
-        serve, limit = self.listening
-        connection = Connection(self, limit)
+        serve, limit, context = there.listening
+        connection = Connection(self, limit, (here, there))
         self.connections[connection] = True
-        connection.task = asyncio.create_task(serve(*connection.server))
+        asyncio.get_running_loop().create_task(
+            serve(*connection.server), context=context.copy()
+        )
         return connection.client
 
-    # Server
+    # Computers
 
-    async def run_server(self):
+    async def run_computer(self, computer):
+        """What an operator and a service manager do: start it, and again after a stop."""
         while True:
-            self.crashed = asyncio.Event()
-            weather = SiteWeather(self.weather)
-            self.fleet = Fleet(self.folder, weather, self.clock, **self.options)
-            try:
-                self.watch_log(self.fleet.journal)
-                await self.fleet.start()
-            except PowerCut:
-                self.power_cut("while starting")
-            except JournalError as exc:
-                self.fail(f"refused to start: {exc}")
-                return
-            else:
-                self.log(f"server up with {self.fleet.journal.recovered}")
-                self.check_recovery()
-                await self.crashed.wait()
+            computer.stopped.clear()
+            computer.starts += 1
+            context = contextvars.copy_context()
+            context.run(HERE.set, computer)
+            asyncio.get_running_loop().create_task(self.serve(computer), context=context)
+            await computer.stopped.wait()
             await asyncio.sleep(self.rng.expovariate(1 / 8))
 
-    def watch_log(self, journal):
-        append = journal.append
+    async def serve(self, computer):
+        try:
+            if computer.job in ("follow", "take over"):
+                if computer.job == "follow":
+                    await self.follow(computer)
+                await self.lead(computer, take_over=True)
+            else:
+                await self.lead(computer)
+            await computer.server.failed
+        except PowerCut:
+            self.power_cut(computer, "while starting")
+        except Replaced as exc:
+            self.log(f"{computer.folder.name} stops: {exc}")
+            # If the other one is wrong about being in charge, the checks will show it.
+            self.charge, self.copied = self.other(computer), False
+            computer.job = "follow"
+            self.power_cut(computer, "after being replaced")
+        except JournalError as exc:
+            self.fail(f"refused to start: {exc}")
+
+    async def follow(self, computer):
+        standby = Standby(computer.folder, rotate_bytes=self.rotate_bytes)
+        computer.server = standby
+        self.watch_log(computer, standby.journal)
+        await standby.start()
+        self.log(f"{computer.folder.name} is a standby")
+        await standby.wait_until_needed()
+        await standby.stop()
+
+    async def lead(self, computer, take_over=False):
+        copier = None
+        if computer.job == "main":
+            copier = Copier("", self.other(computer).port, rng=self.rng)
+        computer.server = fleet = Fleet(
+            computer.folder,
+            SiteWeather(self.weather),
+            self.clock,
+            rotate_bytes=self.rotate_bytes,
+            copier=copier,
+            take_over=take_over,
+            **self.options,
+        )
+        self.watch_log(computer, fleet.journal)
+        await fleet.start()
+        if take_over:
+            # From now on its owner starts it as the only main server.
+            computer.job, self.charge, self.copied = "alone", computer, False
+            self.count["takeovers"] += 1
+        self.log(f"{computer.folder.name} up, term {fleet.term}, {fleet.journal.recovered}")
+        self.check_recovery(computer)
+
+    def other(self, computer):
+        return next(c for c in self.computers.values() if c is not computer)
+
+    def watch_log(self, computer, journal):
+        append, compact = journal.append, journal.compact
+
+        def trying(room, seq, *reading):
+            computer.tried.setdefault((room, seq), set()).add(tuple(reading))
 
         def watched(records):
+            for room, kind, *values in records:
+                if kind == "reading":
+                    trying(room, *values)
             append(records)
             for room, kind, *values in records:
                 if kind == "reading":
-                    if values[0] <= self.newest.get(room, 0):
+                    if values[0] <= computer.newest.get(room, 0):
                         self.fail(f"{room} reading {values[0]} was stored again")
-                    self.newest[room] = values[0]
-                    self.durable[room, values[0]] = tuple(values[1:])
+                    computer.newest[room] = values[0]
+                    computer.kept[room, values[0]] = tuple(values[1:])
 
-        journal.append = watched
+        def watched_compact(state):
+            for room, saved in state.items():
+                if room:
+                    trying(room, *saved[1:])
+            compact(state)
+            if isinstance(computer.server, Standby):  # perhaps the main server's state
+                computer.newest = {}
+                for room, saved in state.items():
+                    if room:
+                        computer.newest[room] = saved[1]
+                        computer.kept[room, saved[1]] = tuple(saved[2:])
 
-    def power_cut(self, when):
-        fleet, self.fleet = self.fleet, None
+        journal.append, journal.compact = watched, watched_compact
+
+    def power_cut(self, computer, when):
         self.count["power cuts"] += 1
-        self.log("power cut " + when)
-        self.listening = None
-        for task in (*getattr(fleet, "_tasks", ()), fleet._disk_work):
-            if task:
+        self.log(f"{computer.folder.name}: power cut {when}")
+        computer.starts += 1  # nothing it was doing may continue
+        computer.listening = None
+        for task in list(computer.tasks):
+            if task is not asyncio.current_task():
                 task.cancel()
         for connection in list(self.connections):
-            connection.task.cancel()
-            connection.reset()
-        fleet.journal.close()
-        self.lose_unsynced()
-        self.crashed.set()
+            if computer in connection.ends:
+                # The other end may never hear about it.
+                if None not in connection.ends and self.rng.random() < 0.5:
+                    connection.silent = True
+                else:
+                    connection.reset()
+        server, computer.server = computer.server, None
+        if server:
+            server.journal.close()
+        self.lose_unsynced(computer)
+        computer.stopped.set()
 
-    def check_recovery(self):
-        self.newest = {name: state.seq for name, state in self.fleet.rooms.items()}
-        for name, state in self.fleet.rooms.items():
+    def lose_computer(self, computer):
+        """Destroy it with its disk, and put an empty one in its place."""
+        self.power_cut(computer, "for ever")
+        self.count["computers lost"] += 1
+        shutil.rmtree(computer.folder)
+        self.synced = {
+            path.stat().st_ino: self.synced.get(path.stat().st_ino, 0)
+            for c in self.computers.values()
+            if c is not computer
+            for path in sorted(c.folder.iterdir())
+        }
+        computer.folder.mkdir()
+        computer.kept, computer.tried, computer.newest = {}, {}, {}
+        computer.job = "follow"
+        if computer is self.charge:
+            self.charge = self.other(computer)
+        self.copied = False
+
+    async def operate(self):
+        """Keep two computers working together, as docs/ROOM_SERVICE.md says."""
+        waiting = 0
+        while True:
+            await asyncio.sleep(5)
+            charge = self.charge
+            other = self.other(charge)
+            # Ask both: the main server notices a lost standby only later.
+            copier = charge.fleet and charge.fleet.copier
+            standby = isinstance(other.server, Standby) and other.server
+            if copier and copier.connected and standby and standby.complete:
+                self.copied = True
+            waiting = waiting + 1 if charge.job == other.job == "follow" else 0
+            if waiting > 5:
+                self.log(f"the operator makes {charge.folder.name} take over")
+                self.power_cut(charge, "by the operator")
+                charge.job, waiting = "take over", 0
+            elif charge.job == "alone" and other.job == "follow" and charge.fleet:
+                self.log(f"the operator gives {charge.folder.name} a standby again")
+                charge.job = "main"
+                self.power_cut(charge, "by the operator")
+
+    def check_recovery(self, computer):
+        rooms = computer.fleet.rooms
+        computer.newest = {name: state.seq for name, state in rooms.items()}
+        for name, state in rooms.items():
             # Power may have failed after the disk had it but before the server knew.
-            value = state.t, state.indoor_c, state.rh
-            if self.durable.setdefault((name, state.seq), value) != value:
+            key, value = (name, state.seq), (state.t, state.indoor_c, state.rh)
+            if state.seq and value not in computer.tried.get(key, ()):
                 self.fail(f"{name} reading {state.seq} came back changed: {value}")
+            if computer is self.charge and self.confirmed.get(key, value) != value:
+                self.fail(f"{name} reading {state.seq} is not the confirmed one: {value}")
+            computer.kept[key] = value
+        if computer is not self.charge:
+            return  # an old main server, which must not confirm anything
         for name, agent in self.agents.items():
-            state = self.fleet.rooms.get(name)
-            seq = state.seq if state else 0
+            seq = rooms[name].seq if name in rooms else 0
             if seq < agent.promised:
                 self.fail(f"{name} lost reading {agent.promised}, server is at {seq}")
 
@@ -330,8 +494,11 @@ class World:
         self.log(f"{agent.room} reading {reading['seq']}: {result}")
         if result in ("stored", "duplicate"):
             agent.promised = max(agent.promised, reading["seq"])
-            kept = self.durable.get((agent.room, reading["seq"]))
-            if kept != (reading["t"], reading["indoor_c"], reading["rh"]):
+            key = agent.room, reading["seq"]
+            value = reading["t"], reading["indoor_c"], reading["rh"]
+            self.confirmed[key] = value
+            kept = self.charge.kept.get(key)
+            if kept != value:
                 self.fail(
                     f"{agent.room} was told reading {reading['seq']} is {result}, "
                     f"but the server kept {kept} instead of {reading}"
@@ -396,8 +563,20 @@ class World:
                     self.log("a connection goes silent")
                     connection.silent = True
                 self.count["connections lost"] += 1
-            if self.fleet and self.listening and rng.random() < self.cut_rate:
-                self.power_cut("while running")
+            for computer in self.computers.values():
+                if computer.listening and rng.random() < self.cut_rate:
+                    self.power_cut(computer, "while running")
+            if self.pair and rng.random() < self.drop_rate / 4:
+                self.count["links cut"] += 1
+                self.apart_until = self.loop.now + rng.uniform(1, 60)
+                self.log(f"the computers are apart until {self.apart_until:.0f}")
+                for connection in self.connections:
+                    if None not in connection.ends:
+                        connection.silent = True
+            if self.pair and rng.random() < self.lose_rate:
+                computer = rng.choice(list(self.computers.values()))
+                if computer is not self.charge or self.copied:
+                    self.lose_computer(computer)
 
     async def run(self, minutes):
         rng = self.rng
@@ -412,7 +591,16 @@ class World:
             for h in range(hour, hour + rng.choice((2, 24)))
         }
         self.agents = {}
-        tasks = [asyncio.create_task(self.run_server())]
+        self.computers = {1: Computer(self.folder / "A", 1, "main" if self.pair else "alone")}
+        if self.pair:
+            self.computers[2] = Computer(self.folder / "B", 2, "follow")
+        self.charge = self.computers[1]  # whose data counts
+        tasks = []
+        for computer in self.computers.values():
+            computer.folder.mkdir()
+            tasks.append(asyncio.create_task(self.run_computer(computer)))
+        if self.pair:
+            tasks.append(asyncio.create_task(self.operate()))
         names = [f"room{i}" for i in range(rng.randint(1, 6))]
         tasks += [asyncio.create_task(self.run_room(name)) for name in names]
         tasks.append(asyncio.create_task(self.trouble()))
@@ -421,6 +609,8 @@ class World:
         self.faults = False
         # Everyone must recover without help.
         await asyncio.sleep(300)
+        if self.pair and not self.copied:
+            self.fail("the two computers did not get back together")
         for name, agent in self.agents.items():
             late = len(agent.readings)
             if not agent.connected or late > 2:
@@ -438,13 +628,21 @@ class World:
         for task in others:
             task.cancel()
         await asyncio.gather(*others, return_exceptions=True)
-        if self.fleet:
-            self.fleet.journal.close()
+        for computer in self.computers.values():
+            if computer.server:
+                computer.server.journal.close()
 
 
 class WatchedAgent(RoomAgent):
     def __init__(self, world, name, people, promised):
-        super().__init__(name, 1, people=people, clock=world.clock, rng=world.rng)
+        super().__init__(
+            name,
+            1,
+            people=people,
+            clock=world.clock,
+            rng=world.rng,
+            standby=("", 2) if world.pair else None,
+        )
         self.world = world
         self.promised = promised  # newest reading the server said it has
         self.unsure = None  # reading sent without getting an answer
@@ -472,7 +670,7 @@ def simulate(seed, minutes=20, trace=False):
         unlink = Path.unlink
 
         def watched_unlink(path, *args, **kwargs):
-            if path.parent != world.folder:
+            if path.parent.parent != world.folder:
                 return unlink(path, *args, **kwargs)
 
             def step():
@@ -507,6 +705,7 @@ def simulate(seed, minutes=20, trace=False):
 
 
 def _job(seed):
+    logging.disable()
     return seed, simulate(seed)
 
 
@@ -519,6 +718,7 @@ def main():
     parser.add_argument("--workers", type=int, default=max(1, (os.cpu_count() or 2) // 2))
     args = parser.parse_args()
     if args.seed is not None:
+        logging.disable()
         failures, fingerprint, count = simulate(args.seed, trace=args.trace)
         print(f"seed {args.seed}, fingerprint {fingerprint}, {dict(count)}")
         for failure in failures:

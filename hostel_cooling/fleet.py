@@ -3,12 +3,13 @@
 Rooms connect over TCP and exchange one JSON object per line:
 
     room:   {"type": "hello", "room": "A-101", "profile": {"people": [...]}}
-    server: {"type": "welcome", "seq": 41}
+    server: {"type": "welcome", "seq": 41, "term": 1}
     room:   {"type": "reading", "seq": 42, "t": 1782112500, "indoor_c": 31.2, "rh": 48}
     server: {"type": "ack", "seq": 42, "result": "stored"}
     server: {"type": "plan", "start": 1782111600, "actions": [[2, 1, 0], ...]}
 
-An acknowledged reading is on disk. A room repeats a reading until it is
+An acknowledged reading is on disk, and with --standby on a second computer's disk
+too (see standby.py). A room repeats a reading until it is
 acknowledged, and repeats are harmless because each has a sequence number.
 
 Started with --secret-file, the server only lets in rooms that send their own token
@@ -38,6 +39,7 @@ from .domain import Conditions, Room, number
 from .journal import Journal
 from .paths import ROOT
 from .roommates import daily_routine
+from .standby import Copier, Replaced, Standby, apply
 
 log = logging.getLogger("hostel_cooling.fleet")
 HORIZON = 12
@@ -183,7 +185,13 @@ class Fleet:
         rotate_bytes=16_000_000,
         secret=None,
         tls=None,
+        copier=None,
+        take_over=False,
+        heartbeat_s=2,
     ):
+        self.copier = copier
+        self.take_over = take_over
+        self.heartbeat_s = heartbeat_s
         self.secret = secret
         self.tls = tls
         self.weather = weather or SiteWeather()
@@ -209,6 +217,7 @@ class Fleet:
 
     async def start(self, host="127.0.0.1", port=0):
         self._recover()
+        self._begin_term()
         self.failed = asyncio.get_running_loop().create_future()
         self._tasks = [
             asyncio.create_task(self._guard(job()))
@@ -235,7 +244,8 @@ class Fleet:
         try:
             await job
         except Exception as exc:
-            log.exception("service stopped")
+            if not isinstance(exc, Replaced):
+                log.exception("service stopped")
             if not self.failed.done():
                 self.failed.set_exception(exc)
 
@@ -246,23 +256,39 @@ class Fleet:
         await asyncio.gather(*self._tasks, return_exceptions=True)
         if self._disk_work:
             await asyncio.wait([self._disk_work])
+        if self.copier:
+            self.copier.close()
         for link in list(self.links):
             link.writer.transport.abort()
         self.journal.close()
 
     def _recover(self):
         records = self.journal.recover()
-        for room, saved in (next(records) or {}).items():
-            data, *values = saved
-            self.rooms[room] = RoomState(RoomProfile(data), *values)
-        for room, kind, *values in records:
-            state = self._room(room)
-            if kind == "profile":
-                state.profile = RoomProfile(values[0])
-            else:
-                state.seq, state.t, state.indoor_c, state.rh = values
+        saved = next(records) or {}
+        for record in records:
+            apply(saved, record)
+        self.term, self.history, self.sole = saved.pop("", (0, None, False))
+        for room, (data, *values) in saved.items():
+            profile = RoomProfile(data) if data else self._default
+            self.rooms[room] = RoomState(profile, *values)
         self.dirty = {r: True for r, s in self.rooms.items() if s.indoor_c is not None}
         self._wake.set()
+
+    def _begin_term(self):
+        before = self.term, self.history, self.sole
+        if self.history is None or self.take_over:
+            self.history = self.history or secrets.token_hex(8)
+            self.term += 1
+            self.sole = self.take_over
+        if self.copier:
+            self.sole = False  # from now on the standby may become newer than this one
+        now = self.term, self.history, self.sole
+        if now != before:
+            self.journal.append([["", "term", *now]])
+
+    def _saved(self):
+        rooms = {room: state.saved() for room, state in self.rooms.items()}
+        return {"": [self.term, self.history, self.sole], **rooms}
 
     def _room(self, room):
         return self.rooms.setdefault(room, RoomState(self._default))
@@ -325,6 +351,8 @@ class Fleet:
             if link.room is None:
                 raise ValueError("say hello first")
             self._enqueue(link, ("reading", link.room, message), received)
+        elif kind == "copy":  # an old main server, back after this one took over
+            link.send({"type": "in_charge", "term": self.term})
         else:
             raise ValueError("unknown message type")
 
@@ -347,18 +375,34 @@ class Fleet:
 
     async def _store_forever(self):
         while True:
-            batch = [await self.queue.get()]
+            batch = []
+            try:
+                async with asyncio.timeout(self.heartbeat_s if self.copier else None):
+                    batch.append(await self.queue.get())
+            except TimeoutError:
+                pass  # an empty batch tells the standby that this server is alive
             while len(batch) < 2048 and not self.queue.empty():
                 batch.append(self.queue.get_nowait())
             records, replies = [], []
             for link, (kind, room, value), received in batch:
                 handle = self._hello if kind == "hello" else self._reading
                 replies.append((link, handle(link, room, value, records), received))
+            # Even a batch without records goes to the standby. Its answer proves that
+            # the standby has not taken over, so these replies are still true.
+            copying = self.copier and asyncio.create_task(
+                self.copier.store(records, self._saved)
+            )
+            try:
+                if records:
+                    await self._on_disk(self.journal.append, records)
+                if copying:
+                    await copying
+            finally:
+                if copying:
+                    copying.cancel()
             if records:
-                await self._on_disk(self.journal.append, records)
                 if self.journal.full:
-                    state = {r: s.saved() for r, s in self.rooms.items()}
-                    await self._on_disk(self.journal.compact, state)
+                    await self._on_disk(self.journal.compact, self._saved())
                     self.count["snapshots"] += 1
             done = time.perf_counter()
             for link, reply, received in replies:
@@ -380,7 +424,7 @@ class Fleet:
         if state.indoor_c is not None:
             self.dirty[room] = True
         self.count["hellos"] += 1
-        return {"type": "welcome", "seq": state.seq}
+        return {"type": "welcome", "seq": state.seq, "term": self.term}
 
     def _reading(self, link, room, reading, records):
         state = self.rooms[room]
@@ -504,6 +548,8 @@ class Fleet:
                 self.weather.local_hour(self.clock())
             ),
             "recovered": self.journal.recovered,
+            "term": self.term,
+            "standby": self.copier and self.copier.connected,
         }
 
 
@@ -550,6 +596,25 @@ def read_secret(path):
     return secret
 
 
+def address(text):
+    host, _, port = text.rpartition(":")
+    if not host or not port.isdigit():
+        raise argparse.ArgumentTypeError("use HOST:PORT")
+    return host.strip("[]"), int(port)
+
+
+async def follow(args, standby):
+    """Keep a copy until the main server goes silent."""
+    await standby.start(args.host, args.port)
+    log.info("standby on %s:%d, waiting for the main server", args.host, standby.port)
+    args.port = standby.port
+    try:
+        await standby.wait_until_needed()
+    finally:
+        await standby.stop()
+    log.warning("the main server went silent, taking over")
+
+
 async def main():
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("--host", default="127.0.0.1")
@@ -564,6 +629,16 @@ async def main():
     parser.add_argument("--cert", type=Path, help="TLS certificate")
     parser.add_argument("--key", type=Path, help="TLS private key")
     parser.add_argument("--token", metavar="ROOM", help="print this room's token and stop")
+    group = parser.add_argument_group("two computers")
+    group.add_argument("--standby", type=address, metavar="HOST:PORT", help="keep a copy there")
+    group.add_argument("--standby-cert", type=Path, help="certificate to expect from it")
+    group.add_argument("--follow", action="store_true", help="be the standby")
+    group.add_argument("--takeover-s", type=float, default=10, help="silence before taking over")
+    group.add_argument(
+        "--take-over",
+        action="store_true",
+        help="use a copy now. First make sure the old main server is off",
+    )
     args = parser.parse_args()
     secret = read_secret(args.secret_file) if args.secret_file else None
     if args.token:
@@ -575,15 +650,30 @@ async def main():
     if args.cert:
         tls = ssl.create_default_context(ssl.Purpose.CLIENT_AUTH)
         tls.load_cert_chain(args.cert, args.key)
-    if args.host not in ("127.0.0.1", "localhost", "::1") and not (secret and tls):
+    here = ("127.0.0.1", "localhost", "::1")
+    if args.host not in here and not (secret and tls):
         parser.error("listening beyond this computer needs --secret-file, --cert and --key")
+    if args.follow and (args.standby or args.take_over):
+        parser.error("--follow cannot be used with --standby or --take-over")
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(message)s")
+    # No room can have an empty name, so this token is only for copying.
+    copy_token = room_token(secret, "") if secret else None
+    copier = None
+    if args.standby:
+        trust = args.standby_cert and ssl.create_default_context(cafile=args.standby_cert)
+        if args.standby[0] not in here and not (secret and trust):
+            parser.error("a standby on another computer needs --secret-file and --standby-cert")
+        copier = Copier(*args.standby, token=copy_token, tls=trust)
+    if args.follow:
+        await follow(args, Standby(args.data, args.takeover_s, token=copy_token, tls=tls))
     fleet = Fleet(
         args.data,
         queue_size=args.queue,
         plan_threads=args.threads,
         secret=secret,
         tls=tls,
+        copier=copier,
+        take_over=args.follow or args.take_over,
     )
     await fleet.start(args.host, args.port)
     # Python's cyclic garbage collector stops everything while it walks all objects,
@@ -598,6 +688,8 @@ async def main():
     log.info("room service on %s:%d, recovered %s", args.host, fleet.port, fleet.journal.recovered)
     try:
         await fleet.failed
+    except Replaced as exc:
+        raise SystemExit(str(exc)) from None
     finally:
         if not args.no_weather:
             weather_task.cancel()
