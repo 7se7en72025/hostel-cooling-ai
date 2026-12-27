@@ -1,5 +1,7 @@
 # Hostel Cooling AI
 
+[![Tests](https://github.com/7se7en72025/hostel-cooling-ai/actions/workflows/tests.yml/badge.svg?branch=main)](https://github.com/7se7en72025/hostel-cooling-ai/actions/workflows/tests.yml)
+
 Many hostel rooms in India have a fan, a window and a curtain, but no air conditioner. This project plans how to use them hour by hour: it learns what each student likes, predicts how the room will heat up, and balances comfort against electricity.
 
 ![Live view of 300 simulated rooms carrying on while the server is stopped](docs/images/live-demo.jpg)
@@ -27,6 +29,8 @@ flowchart LR
 The language model never controls anything. It only proposes preferences, and every fan, window and curtain setting comes from a fixed list of allowed actions.
 
 **All rooms, students and savings here are simulated.** Nothing has been tested in a real hostel. Read about [the fault that changed the study's main result](#corrected-the-fan-switched-off-in-extreme-heat) before quoting any energy number.
+
+**Jump to:** [run the app](#start-the-complete-application) · [C++ planner](#c-planner) · [roommates](#roommates-who-want-different-temperatures) · [room service](#room-service-for-thousands-of-rooms) · [corrected result](#corrected-the-fan-switched-off-in-extreme-heat) · [run the tests](#run-the-tests) · [course submission](#submission-and-evidence)
 
 More: [room service design](docs/ROOM_SERVICE.md) · [methods](docs/METHODS.md) · [literature](docs/LITERATURE.md)
 
@@ -223,6 +227,8 @@ Replay is explicitly labeled and refuses requests absent from the recorded journ
 
 ## Submission and evidence
 
+**These files are kept as submitted, so they still show the old energy result.** The 35.1% fan saving in the report, slides, viva guide and overview came from [a fault that is now corrected](#corrected-the-fan-switched-off-in-extreme-heat). Do not quote it.
+
 For the Desktop handoff, run `python tools/build_submission.py`, then `powershell -NoProfile -ExecutionPolicy Bypass -File tools/prepare_desktop.ps1`. The **Hostel Cooling AI - Professor Handoff** folder groups the report, overview, slides PDF and ZIP under **01 Submit to Professor**. **02 Take to Viva** holds the editable deck, viva guide and dashboard launcher. If the destination is already in use, the script creates a dated copy.
 
 The final handoff includes a **14-page report**, **18-slide editable PowerPoint with native charts/tables and speaker notes**, a rendered slide PDF, and an **8-page viva guide with 34 questions and answers**. All four files are in outputs/study/. The application also links to the report, presentation and guide from Compare controllers.
@@ -278,6 +284,15 @@ The frozen 24-phrase benchmark achieved 17/24 exact matches (70.8%) without user
 The study reports energy and comfort together, including unfavorable outcomes. Fan EPI means fan kWh divided by floor area during the simulated period; it is not annual whole-building EPI. GRIHA/LEED course context does not imply a rating implementation or certification. The adaptive reference has a documented awake/study eligibility scope and a fallback elsewhere.
 
 The fitted RC model and ANN remain simplified synthetic models. Low prediction error does not prove accurate physical parameters. Comfort and acceptance derive from an assumed numerical occupant, so neither establishes human benefit. Routine and language evaluation measure software behavior on declared synthetic datasets. A measured human study would answer a different empirical question.
+
+## Run the tests
+
+```powershell
+python -m unittest discover -s tests
+python tools/verify_submission.py
+```
+
+Tests that need the C++ planner are skipped until you [build it](#c-planner). GitHub runs the tests on Windows and Linux for every push. It also runs the sanitizers, the fault simulator and a small load test.
 
 ## Optional modes and development
 
